@@ -578,6 +578,7 @@ class DeltaWindow(Gtk.Window):
         return GLib.SOURCE_REMOVE
 
     def verify_smoke_game(self):
+        global _SHARED_STATE
         try:
             game_view = self.smoke_game_view
             title = game_view.get_title() or ""
@@ -590,7 +591,8 @@ class DeltaWindow(Gtk.Window):
                 )
             self.state["preferences"]["theme"] = "Dark"
             save_state(self.state)
-            saved = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+            _SHARED_STATE = None
+            saved = load_state()
             if saved["preferences"]["theme"] != "Dark" or not saved["bookmarks"]:
                 raise RuntimeError("Browser settings or bookmarks did not persist")
             print("Delta Linux smoke test passed: about, tabs, local Dino page, persistent settings/bookmarks")
