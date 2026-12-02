@@ -102,8 +102,7 @@ struct BrowserWindow: View {
     @State private var addressText = ""
     @State private var panel: BrowserPanel?
     @FocusState private var addressFocused: Bool
-    @AppStorage("delta.theme") private var theme = "Системная"
-    @AppStorage("delta.zoom") private var zoom = 1.0
+    @ObservedObject private var preferences = BrowserPreferences.shared
     @ObservedObject private var updateManager = UpdateManager.shared
     @State private var showingUpdateNotice = false
     @State private var updateAlertTitle = "Обновление Delta"
@@ -117,8 +116,8 @@ struct BrowserWindow: View {
             Divider()
             pageContent
         }
-        .scaleEffect(zoom, anchor: .topLeading)
-        .preferredColorScheme(theme == "Светлая" ? .light : (theme == "Тёмная" ? .dark : nil))
+        .scaleEffect(preferences.zoom, anchor: .topLeading)
+        .preferredColorScheme(preferences.theme == "Светлая" ? .light : (preferences.theme == "Тёмная" ? .dark : nil))
         .background(Color(nsColor: .windowBackgroundColor))
         .onChange(of: store.selectedTabID) { _ in
             BrowserStore.active = store

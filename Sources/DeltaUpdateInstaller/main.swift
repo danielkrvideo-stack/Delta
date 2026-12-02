@@ -26,6 +26,7 @@ enum InstallerError: LocalizedError {
     case appNotStopped
     case targetNotWritable
     case archiveMissing
+    case unsafeArchive
     case appMissing
     case wrongBundle
     case replacementFailed(String)
@@ -36,6 +37,7 @@ enum InstallerError: LocalizedError {
         case .appNotStopped: return "Delta не завершилась. Обновление не установлено."
         case .targetNotWritable: return "Нет прав для обновления этой папки. Переместите Delta в папку «Программы» пользователя."
         case .archiveMissing: return "Архив обновления не найден."
+        case .unsafeArchive: return "Архив обновления содержит небезопасные или неподдерживаемые пути."
         case .appMissing: return "В архиве отсутствует Delta.app."
         case .wrongBundle: return "Архив содержит не приложение Delta."
         case let .replacementFailed(message): return "Не удалось заменить Delta: \(message)"
@@ -52,11 +54,125 @@ func showError(_ message: String) {
     alert.runModal()
 }
 
+func readUInt16(_ data: Data, at offset: Int) -> UInt16? {
+    guard offset >= 0, offset + 2 <= data.count else { return nil }
+    return UInt16(data[offset]) | (UInt16(data[offset + 1]) << 8)
+}
+
+func readUInt32(_ data: Data, at offset: Int) -> UInt32? {
+    guard offset >= 0, offset + 4 <= data.count else { return nil }
+    return UInt32(data[offset]) |
+        (UInt32(data[offset + 1]) << 8) |
+        (UInt32(data[offset + 2]) << 16) |
+        (UInt32(data[offset + 3]) << 24)
+}
+
+func validateArchive(at url: URL) throws {
+    let fileSize = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+    guard fileSize >= 22, fileSize <= 100 * 1024 * 1024 else {
+        throw InstallerError.unsafeArchive
+    }
+    let data = try Data(contentsOf: url, options: .mappedIfSafe)
+    let searchStart = max(0, data.count - 65_557)
+    var endRecord: Int?
+    for offset in stride(from: data.count - 22, through: searchStart, by: -1) {
+        if readUInt32(data, at: offset) == 0x0605_4b50,
+           let commentLength = readUInt16(data, at: offset + 20),
+           offset + 22 + Int(commentLength) <= data.count {
+            endRecord = offset
+            break
+        }
+    }
+    guard let endRecord,
+          readUInt16(data, at: endRecord + 4) == 0,
+          readUInt16(data, at: endRecord + 6) == 0,
+          let diskEntryCount = readUInt16(data, at: endRecord + 8),
+          let entryCount = readUInt16(data, at: endRecord + 10),
+          diskEntryCount == entryCount, entryCount > 0, entryCount <= 10_000,
+          let centralSize = readUInt32(data, at: endRecord + 12),
+          let centralOffset = readUInt32(data, at: endRecord + 16),
+          centralSize != UInt32.max, centralOffset != UInt32.max,
+          Int(centralOffset) + Int(centralSize) <= endRecord else {
+        throw InstallerError.unsafeArchive
+    }
+
+    var cursor = Int(centralOffset)
+    let centralEnd = cursor + Int(centralSize)
+    var paths = Set<String>()
+    var totalUncompressedSize: UInt64 = 0
+    for _ in 0..<entryCount {
+        guard readUInt32(data, at: cursor) == 0x0201_4b50,
+              let flags = readUInt16(data, at: cursor + 8),
+              flags & 0x0001 == 0,
+              let compressedSize = readUInt32(data, at: cursor + 20),
+              let uncompressedSize = readUInt32(data, at: cursor + 24),
+              let nameLength = readUInt16(data, at: cursor + 28),
+              let extraLength = readUInt16(data, at: cursor + 30),
+              let entryCommentLength = readUInt16(data, at: cursor + 32),
+              let externalAttributes = readUInt32(data, at: cursor + 38),
+              let localHeaderOffset = readUInt32(data, at: cursor + 42) else {
+            throw InstallerError.unsafeArchive
+        }
+        guard compressedSize != UInt32.max, localHeaderOffset != UInt32.max else {
+            throw InstallerError.unsafeArchive
+        }
+        let nameStart = cursor + 46
+        let nameEnd = nameStart + Int(nameLength)
+        let entryEnd = nameEnd + Int(extraLength) + Int(entryCommentLength)
+        guard nameLength > 0, entryEnd <= centralEnd, uncompressedSize != UInt32.max,
+              let name = String(data: data[nameStart..<nameEnd], encoding: .utf8),
+              !name.hasPrefix("/"), !name.contains("\\"), !name.contains("\0") else {
+            throw InstallerError.unsafeArchive
+        }
+
+        let normalizedName = name.hasSuffix("/") ? String(name.dropLast()) : name
+        let components = normalizedName.split(separator: "/", omittingEmptySubsequences: false)
+        guard !components.isEmpty, components.first == "Delta.app",
+              components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }),
+              !(components.count == 1 && !name.hasSuffix("/")),
+              paths.insert(normalizedName.lowercased()).inserted else {
+            throw InstallerError.unsafeArchive
+        }
+
+        let localOffset = Int(localHeaderOffset)
+        guard readUInt32(data, at: localOffset) == 0x0403_4b50,
+              let localFlags = readUInt16(data, at: localOffset + 6),
+              localFlags & 0x0001 == 0,
+              let localNameLength = readUInt16(data, at: localOffset + 26),
+              let localExtraLength = readUInt16(data, at: localOffset + 28) else {
+            throw InstallerError.unsafeArchive
+        }
+        let localNameStart = localOffset + 30
+        let localNameEnd = localNameStart + Int(localNameLength)
+        let localDataStart = localNameEnd + Int(localExtraLength)
+        guard localNameEnd <= Int(centralOffset),
+              let localName = String(data: data[localNameStart..<localNameEnd], encoding: .utf8),
+              localName == name,
+              localDataStart + Int(compressedSize) <= Int(centralOffset) else {
+            throw InstallerError.unsafeArchive
+        }
+
+        let unixMode = UInt16((externalAttributes >> 16) & 0xffff)
+        let fileType = unixMode & 0xf000
+        guard fileType != 0xa000,
+              fileType == 0 || fileType == 0x8000 || fileType == 0x4000 else {
+            throw InstallerError.unsafeArchive
+        }
+        totalUncompressedSize += UInt64(uncompressedSize)
+        guard totalUncompressedSize <= 500 * 1024 * 1024 else {
+            throw InstallerError.unsafeArchive
+        }
+        cursor = entryEnd
+    }
+    guard cursor == centralEnd else { throw InstallerError.unsafeArchive }
+}
+
 func run(_ arguments: InstallerArguments) throws {
     let fileManager = FileManager.default
     guard fileManager.fileExists(atPath: arguments.archive.path) else {
         throw InstallerError.archiveMissing
     }
+    try validateArchive(at: arguments.archive)
 
     let parent = arguments.target.deletingLastPathComponent()
     guard fileManager.isWritableFile(atPath: parent.path) else {

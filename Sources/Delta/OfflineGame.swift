@@ -7,7 +7,7 @@ private struct DinoObstacle {
 }
 
 struct OfflineGameView: View {
-    @AppStorage("delta.dinoBest") private var bestScore = 0
+    @ObservedObject private var preferences = BrowserPreferences.shared
     @State private var score = 0
     @State private var dinoY: CGFloat = 0
     @State private var velocity: CGFloat = 0
@@ -63,7 +63,7 @@ struct OfflineGameView: View {
                             .font(.system(size: 13, weight: .semibold, design: .rounded))
                             .tracking(1.2)
                         Spacer()
-                        Text("СЧЁТ  \(score)    РЕКОРД  \(bestScore)")
+                        Text("СЧЁТ  \(score)    РЕКОРД  \(preferences.dinoBest)")
                             .font(.system(size: 12, weight: .medium, design: .monospaced))
                     }
                     .foregroundStyle(.secondary)
@@ -124,7 +124,7 @@ struct OfflineGameView: View {
         }
         if hit {
             gameOver = true
-            bestScore = max(bestScore, score)
+            preferences.dinoBest = max(preferences.dinoBest, score)
         }
     }
 

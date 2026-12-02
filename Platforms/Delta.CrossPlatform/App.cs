@@ -19,6 +19,10 @@ internal sealed class BrowserWindow : Form
     private readonly Dictionary<TabPage, WebView2> _views = [];
     private readonly Dictionary<CoreWebView2DownloadOperation, string> _activeDownloads = [];
     private readonly List<string> _closedTabs = [];
+    private readonly HashSet<string> _allowedLocalNavigations = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _safeBrowsingOverrides = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<WebView2, string> _safeBrowsingWarnings = [];
+    private readonly Dictionary<WebView2, string> _pendingSafeNavigations = [];
     private bool _restoring;
 
     public BrowserWindow(string? openFile, bool restoreSession = true, bool smokeTest = false)
@@ -205,7 +209,7 @@ internal sealed class BrowserWindow : Form
 
     private static bool IsRestorable(string url) =>
         Uri.TryCreate(url, UriKind.Absolute, out var uri) &&
-        (uri.Scheme is "http" or "https" or "file" || url.StartsWith("about:", StringComparison.OrdinalIgnoreCase));
+        (uri.Scheme is "http" or "https" || url.Equals("about:blank", StringComparison.OrdinalIgnoreCase));
 
     private void NewTab(string? initialUrl = null)
     {
@@ -227,12 +231,61 @@ internal sealed class BrowserWindow : Form
             await view.EnsureCoreWebView2Async(environment);
             var core = view.CoreWebView2;
             core.Settings.AreDefaultContextMenusEnabled = true;
-            core.Settings.AreDevToolsEnabled = true;
+            core.Settings.AreDevToolsEnabled = false;
             core.Settings.IsStatusBarEnabled = false;
+            core.Settings.IsWebMessageEnabled = false;
+            core.Settings.IsReputationCheckingRequired = true;
             view.ZoomFactor = _data.Preferences.Zoom;
             core.DocumentTitleChanged += (_, _) => UpdateTabTitle(page, core.DocumentTitle);
             core.SourceChanged += (_, _) => { if (_tabs.SelectedTab == page) _address.Text = DisplayAddress(core.Source); };
-            core.NavigationStarting += (_, _) => { if (_tabs.SelectedTab == page) _status.Text = "Загрузка…"; };
+            core.NavigationStarting += (_, e) =>
+            {
+                _pendingSafeNavigations.Remove(view);
+                if (!Uri.TryCreate(e.Uri, UriKind.Absolute, out var target) ||
+                    target.Scheme is not ("http" or "https" or "about" or "file" or "delta-safe"))
+                {
+                    e.Cancel = true;
+                    return;
+                }
+
+                if (target.Scheme == "delta-safe")
+                {
+                    e.Cancel = true;
+                    HandleSafeBrowsingAction(view, target);
+                    return;
+                }
+
+                if (target.Scheme is "http" or "https" && _data.Preferences.SafeBrowsingEnabled &&
+                    !_safeBrowsingOverrides.Remove(target.AbsoluteUri))
+                {
+                    e.Cancel = true;
+                    _pendingSafeNavigations[view] = target.AbsoluteUri;
+                    _ = CheckSafeNavigationAsync(view, target);
+                    return;
+                }
+
+                if (target.IsFile)
+                {
+                    var canonical = new Uri(Path.GetFullPath(target.LocalPath)).AbsoluteUri;
+                    var isCurrentFile = string.Equals(core.Source, canonical, StringComparison.OrdinalIgnoreCase);
+                    if (!IsSupportedLocalHtml(target.LocalPath) ||
+                        (!_allowedLocalNavigations.Remove(canonical) && !isCurrentFile))
+                    {
+                        e.Cancel = true;
+                        return;
+                    }
+
+                    core.Settings.IsScriptEnabled =
+                        string.Equals(Path.GetFullPath(target.LocalPath), Path.GetFullPath(_data.DinoFile),
+                            StringComparison.OrdinalIgnoreCase);
+                }
+                else
+                {
+                    core.Settings.IsScriptEnabled = target.Scheme is "http" or "https";
+                }
+
+                if (_tabs.SelectedTab == page) _status.Text = "Загрузка…";
+            };
             core.NavigationCompleted += (_, e) =>
             {
                 if (_tabs.SelectedTab == page) _status.Text = e.IsSuccess ? "Готово" : "Не удалось загрузить страницу";
@@ -241,11 +294,18 @@ internal sealed class BrowserWindow : Form
                 else if (!e.IsSuccess && IsNetworkFailure(e.WebErrorStatus.ToString()))
                     ShowOfflinePage(page, view);
             };
-            core.NewWindowRequested += (_, e) => { e.Handled = true; NewTab(e.Uri); };
+            core.NewWindowRequested += (_, e) =>
+            {
+                e.Handled = true;
+                if (Uri.TryCreate(e.Uri, UriKind.Absolute, out var target) &&
+                    (target.Scheme is "http" or "https" ||
+                     target.AbsoluteUri.Equals("about:blank", StringComparison.OrdinalIgnoreCase)))
+                    NewTab(target.AbsoluteUri);
+            };
             core.DownloadStarting += (_, e) => ConfigureDownload(e);
             core.ProcessFailed += (_, _) =>
             {
-                if (File.Exists(_data.DinoFile)) core.Navigate(new Uri(_data.DinoFile).AbsoluteUri);
+                if (File.Exists(_data.DinoFile)) NavigateLocalFile(view, _data.DinoFile);
                 else _status.Text = "WebView2 завершил работу; обновите вкладку.";
             };
             if (initialUrl is not null) NavigateIn(view, initialUrl);
@@ -271,6 +331,55 @@ internal sealed class BrowserWindow : Form
         }
     }
 
+    private async Task CheckSafeNavigationAsync(WebView2 view, Uri target)
+    {
+        var threat = await SafeBrowsing.CheckAsync(
+            target.AbsoluteUri, SafeBrowsing.ApiKey(_data.Preferences.SafeBrowsingApiKey));
+        if (view.IsDisposed || view.CoreWebView2 is not { } core ||
+            !_pendingSafeNavigations.Remove(view, out var pending) ||
+            !string.Equals(pending, target.AbsoluteUri, StringComparison.OrdinalIgnoreCase)) return;
+        if (threat is not null) ShowSafeBrowsingWarning(view, target, threat);
+        else
+        {
+            _safeBrowsingOverrides.Add(target.AbsoluteUri);
+            core.Navigate(target.AbsoluteUri);
+        }
+    }
+
+    private void ShowSafeBrowsingWarning(WebView2 view, Uri target, string threat)
+    {
+        _safeBrowsingWarnings[view] = target.AbsoluteUri;
+        var safeTarget = WebUtility.HtmlEncode(target.AbsoluteUri);
+        var threatLabel = WebUtility.HtmlEncode(threat);
+        view.NavigateToString($$"""
+            <!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+            <style>body{margin:0;background:#171214;color:#f8eeee;font:16px system-ui;display:grid;place-items:center;min-height:100vh}
+            main{max-width:620px;padding:36px;border:1px solid #63333a;border-radius:20px;background:#24191c}
+            h1{color:#ff737f}p{line-height:1.55;color:#e4d7da}code{overflow-wrap:anywhere;color:#ffc1c7}
+            a{display:inline-block;margin:12px 10px 0 0;padding:12px 18px;border-radius:10px;background:#d83b4c;color:white;text-decoration:none}
+            a.secondary{background:#49373b}</style><main><h1>Опасный сайт заблокирован</h1>
+            <p>Delta Safe Browsing обнаружил угрозу: <b>{{threatLabel}}</b>.</p><p><code>{{safeTarget}}</code></p>
+            <a href="delta-safe://back">Вернуться в безопасное место</a>
+            <a class="secondary" href="delta-safe://proceed">Продолжить (небезопасно)</a></main>
+            """);
+    }
+
+    private void HandleSafeBrowsingAction(WebView2 view, Uri action)
+    {
+        if (action.Host == "back")
+        {
+            _safeBrowsingWarnings.Remove(view);
+            if (view.CoreWebView2?.CanGoBack == true) view.CoreWebView2.GoBack();
+            else view.CoreWebView2?.Navigate("about:blank");
+            return;
+        }
+        if (action.Host == "proceed" && _safeBrowsingWarnings.Remove(view, out var target))
+        {
+            _safeBrowsingOverrides.Add(target);
+            view.CoreWebView2?.Navigate(target);
+        }
+    }
+
     private static bool IsNetworkFailure(string status) =>
         status is "Disconnected" or "InternetDisconnected";
 
@@ -283,7 +392,30 @@ internal sealed class BrowserWindow : Form
         }
         page.Text = "Офлайн";
         _address.Text = "";
-        view.CoreWebView2?.Navigate(new Uri(_data.DinoFile).AbsoluteUri);
+        NavigateLocalFile(view, _data.DinoFile);
+    }
+
+    private static bool IsSupportedLocalHtml(string path)
+    {
+        if (Path.GetExtension(path).ToLowerInvariant() is not (".html" or ".htm" or ".xhtml") ||
+            !File.Exists(path)) return false;
+        try
+        {
+            return new FileInfo(path).Length <= 10 * 1024 * 1024;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    private void NavigateLocalFile(WebView2 view, string path)
+    {
+        var fullPath = Path.GetFullPath(path);
+        if (!IsSupportedLocalHtml(fullPath)) return;
+        var uri = new Uri(fullPath).AbsoluteUri;
+        _allowedLocalNavigations.Add(uri);
+        view.CoreWebView2?.Navigate(uri);
     }
 
     private void ConfigureDownload(CoreWebView2DownloadStartingEventArgs e)
@@ -344,7 +476,7 @@ internal sealed class BrowserWindow : Form
         }
         if (Uri.TryCreate(text, UriKind.Absolute, out var parsed) && parsed.IsFile)
         {
-            view.CoreWebView2?.Navigate(parsed.AbsoluteUri);
+            NavigateLocalFile(view, parsed.LocalPath);
             return;
         }
         if (text.Contains("://", StringComparison.Ordinal))
@@ -608,13 +740,15 @@ internal sealed class SettingsDialog : Form
     private readonly ComboBox _theme = new();
     private readonly NumericUpDown _zoom = new();
     private readonly TextBox _downloads = new();
+    private readonly CheckBox _safeBrowsing = new() { Text = "Включить Delta Safe Browsing", AutoSize = true };
+    private readonly TextBox _safeBrowsingApiKey = new() { UseSystemPasswordChar = true };
 
     public SettingsDialog(BrowserData data, List<WebView2> views)
     {
         _data = data;
         _views = views;
         Text = "Настройки Delta";
-        Size = new Size(560, 520);
+        Size = new Size(600, 600);
         StartPosition = FormStartPosition.CenterParent;
         var tabs = new TabControl { Dock = DockStyle.Fill, Padding = new Point(12, 6) };
         tabs.TabPages.Add(CreateGeneralPage());
@@ -668,6 +802,17 @@ internal sealed class SettingsDialog : Form
     private TabPage CreatePrivacyPage()
     {
         var page = NewPage("Приватность");
+        _safeBrowsing.Checked = _data.Preferences.SafeBrowsingEnabled;
+        _safeBrowsingApiKey.Text = _data.Preferences.SafeBrowsingApiKey;
+        page.Controls.Add(_safeBrowsing);
+        AddRow(page, "Google Safe Browsing API key", _safeBrowsingApiKey);
+        page.Controls.Add(new Label
+        {
+            Text = "Ключ можно задать переменной DELTA_SAFE_BROWSING_API_KEY. При проверке URL отправляется Google.",
+            AutoSize = true,
+            MaximumSize = new Size(480, 0),
+            Padding = new Padding(4, 8, 4, 8)
+        });
         foreach (var (caption, kinds) in new[]
         {
             ("Очистить cookies", CoreWebView2BrowsingDataKinds.Cookies),
@@ -728,6 +873,8 @@ internal sealed class SettingsDialog : Form
         _data.Preferences.StartupMode = _startup.SelectedIndex switch { 1 => "home", 2 => "homepage", 3 => "about", _ => "restore" };
         _data.Preferences.Theme = _theme.SelectedItem?.ToString() ?? "System";
         _data.Preferences.Zoom = (double)_zoom.Value;
+        _data.Preferences.SafeBrowsingEnabled = _safeBrowsing.Checked;
+        _data.Preferences.SafeBrowsingApiKey = _safeBrowsingApiKey.Text.Trim();
         if (!string.IsNullOrWhiteSpace(_downloads.Text)) _data.Preferences.DownloadFolder = _downloads.Text;
         Directory.CreateDirectory(_data.Preferences.DownloadFolder);
     }

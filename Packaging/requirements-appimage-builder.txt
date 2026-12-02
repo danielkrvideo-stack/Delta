@@ -1,0 +1,2 @@
+appimage-builder==1.1.0 \
+    --hash=sha256:02ff0a44261c05e2684600261793db6a6d67b15823e5cb25870167a515530aec

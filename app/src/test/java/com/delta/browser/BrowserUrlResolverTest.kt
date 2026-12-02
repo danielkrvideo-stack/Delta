@@ -29,4 +29,12 @@ class BrowserUrlResolverTest {
             BrowserUrlResolver.resolve("javascript:alert(1)", "DuckDuckGo")
         )
     }
+
+    @Test
+    fun treatsLocalFileUrlsAsSearchText() {
+        assertEquals(
+            "https://www.google.com/search?q=file%3A%2F%2F%2Fetc%2Fpasswd",
+            BrowserUrlResolver.resolve("file:///etc/passwd", "Google")
+        )
+    }
 }

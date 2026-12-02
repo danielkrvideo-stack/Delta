@@ -3,13 +3,7 @@ import SwiftUI
 import WebKit
 
 struct SettingsView: View {
-    @AppStorage("delta.homepage") private var homepage = "https://www.google.com"
-    @AppStorage("delta.searchEngine") private var searchEngine = "Google"
-    @AppStorage("delta.newTabMode") private var newTabMode = "home"
-    @AppStorage("delta.startupMode") private var startupMode = "restore"
-    @AppStorage("delta.theme") private var theme = "Системная"
-    @AppStorage("delta.zoom") private var zoom = 1.0
-    @AppStorage("delta.downloadFolder") private var downloadFolder = NSHomeDirectory() + "/Downloads"
+    @ObservedObject private var preferences = BrowserPreferences.shared
     @State private var selectedSection = 0
     @State private var message: String?
 
@@ -28,17 +22,17 @@ struct SettingsView: View {
                 switch selectedSection {
                 case 0:
                     Section("Основные") {
-                        TextField("Домашняя страница", text: $homepage)
-                        Picker("Поисковая система", selection: $searchEngine) {
+                        TextField("Домашняя страница", text: $preferences.homepage)
+                        Picker("Поисковая система", selection: $preferences.searchEngine) {
                             Text("Google").tag("Google")
                             Text("DuckDuckGo").tag("DuckDuckGo")
                             Text("Bing").tag("Bing")
                         }
-                        Picker("Новая вкладка", selection: $newTabMode) {
+                        Picker("Новая вкладка", selection: $preferences.newTabMode) {
                             Text("Стартовая страница").tag("home")
                             Text("Пустая страница (about)").tag("about")
                         }
-                        Picker("При запуске", selection: $startupMode) {
+                        Picker("При запуске", selection: $preferences.startupMode) {
                             Text("Восстановить вкладки").tag("restore")
                             Text("Открыть стартовую страницу").tag("home")
                             Text("Открыть домашнюю страницу").tag("homepage")
@@ -46,19 +40,24 @@ struct SettingsView: View {
                     }
                 case 1:
                     Section("Внешний вид") {
-                        Picker("Тема", selection: $theme) {
+                        Picker("Тема", selection: $preferences.theme) {
                             Text("Системная").tag("Системная")
                             Text("Светлая").tag("Светлая")
                             Text("Тёмная").tag("Тёмная")
                         }
                         HStack {
                             Text("Масштаб интерфейса")
-                            Slider(value: $zoom, in: 0.8...1.2, step: 0.05)
-                            Text("\(Int(zoom * 100))%").monospacedDigit().frame(width: 42)
+                            Slider(value: $preferences.zoom, in: 0.8...1.2, step: 0.05)
+                            Text("\(Int(preferences.zoom * 100))%").monospacedDigit().frame(width: 42)
                         }
                     }
                 case 2:
                     Section("Приватность") {
+                        Toggle("Delta Safe Browsing", isOn: $preferences.safeBrowsingEnabled)
+                        SecureField("Google Safe Browsing API key", text: $preferences.safeBrowsingAPIKey)
+                        Text("Ключ также можно задать через DELTA_SAFE_BROWSING_API_KEY. URL проверяются Google; без ключа защита не блокирует сайты.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                         Button("Очистить историю посещений") {
                             BrowserStore.sharedClearHistory()
                             message = "История посещений очищена."
@@ -76,12 +75,12 @@ struct SettingsView: View {
                 default:
                     Section("Загрузки") {
                         HStack {
-                            Text(downloadFolder).lineLimit(1).truncationMode(.middle)
+                            Text(preferences.downloadFolder).lineLimit(1).truncationMode(.middle)
                             Spacer()
                             Button("Выбрать…") { chooseFolder() }
                         }
                         Button("Открыть папку загрузок") {
-                            NSWorkspace.shared.open(URL(fileURLWithPath: downloadFolder, isDirectory: true))
+                            NSWorkspace.shared.open(URL(fileURLWithPath: preferences.downloadFolder, isDirectory: true))
                         }
                     }
                 }
@@ -109,14 +108,13 @@ struct SettingsView: View {
         panel.canCreateDirectories = true
         panel.prompt = "Выбрать"
         if panel.runModal() == .OK, let url = panel.url {
-            downloadFolder = url.path
+            preferences.downloadFolder = url.path
         }
     }
 }
 
 private extension BrowserStore {
     static func sharedClearHistory() {
-        UserDefaults.standard.removeObject(forKey: "delta.history")
         NotificationCenter.default.post(name: .deltaClearHistory, object: nil)
     }
 }

@@ -1,0 +1,26 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: gradle
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: gradle
+    directory: /app
+    schedule:
+      interval: weekly
+  - package-ecosystem: nuget
+    directory: /Platforms/Delta.CrossPlatform
+    schedule:
+      interval: weekly
+  - package-ecosystem: swift
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: pip
+    directory: /Packaging
+    schedule:
+      interval: weekly

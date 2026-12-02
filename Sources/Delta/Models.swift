@@ -1,9 +1,206 @@
 import AppKit
 import Combine
+import CryptoKit
 import Foundation
 import Network
+import Security
 import SwiftUI
 import WebKit
+
+private enum LocalStateCipher {
+    private static let header = Data("DELTA-AESGCM-1\n".utf8)
+    private static let keyService = "com.delta.browser.local-state"
+    private static let keyAccount = "aes-gcm-256"
+
+    static func seal(_ data: Data, purpose: String) throws -> Data {
+        let box = try AES.GCM.seal(data, using: key(createIfMissing: true), authenticating: Data(purpose.utf8))
+        guard let combined = box.combined else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        return header + combined
+    }
+
+    static func open(_ data: Data, purpose: String) throws -> Data? {
+        guard data.starts(with: header) else { return nil }
+        let box = try AES.GCM.SealedBox(combined: Data(data.dropFirst(header.count)))
+        return try AES.GCM.open(box, using: key(createIfMissing: false), authenticating: Data(purpose.utf8))
+    }
+
+    private static func key(createIfMissing: Bool) throws -> SymmetricKey {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keyService,
+            kSecAttrAccount as String: keyAccount,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecSuccess {
+            guard let data = result as? Data, data.count == 32 else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            return SymmetricKey(data: data)
+        }
+        guard status == errSecItemNotFound else {
+            throw NSError(domain: NSOSStatusErrorDomain, code: Int(status))
+        }
+        guard createIfMissing else {
+            throw NSError(domain: NSOSStatusErrorDomain, code: Int(errSecItemNotFound))
+        }
+
+        let generatedKey = SymmetricKey(size: .bits256)
+        let keyData = generatedKey.withUnsafeBytes { Data($0) }
+        var item = query
+        item.removeValue(forKey: kSecReturnData as String)
+        item.removeValue(forKey: kSecMatchLimit as String)
+        item[kSecValueData as String] = keyData
+        let addStatus = SecItemAdd(item as CFDictionary, nil)
+        if addStatus == errSecSuccess {
+            return generatedKey
+        }
+        if addStatus == errSecDuplicateItem {
+            return try key(createIfMissing: false)
+        }
+        throw NSError(domain: NSOSStatusErrorDomain, code: Int(addStatus))
+    }
+}
+
+@MainActor
+final class BrowserPreferences: ObservableObject {
+    private static let legacyKeys = [
+        "delta.homepage", "delta.searchEngine", "delta.newTabMode", "delta.startupMode",
+        "delta.theme", "delta.zoom", "delta.downloadFolder", "delta.dinoBest",
+        "delta.safeBrowsingEnabled", "delta.safeBrowsingAPIKey"
+    ]
+
+    private struct SavedValues: Codable {
+        var homepage: String
+        var searchEngine: String
+        var newTabMode: String
+        var startupMode: String
+        var theme: String
+        var zoom: Double
+        var downloadFolder: String
+        var dinoBest: Int
+        var safeBrowsingEnabled: Bool
+        var safeBrowsingAPIKey: String
+    }
+
+    static let shared = BrowserPreferences()
+    private let defaults = UserDefaults.standard
+    private let preferencesURL: URL
+    private var ready = false
+    private var canPersist = true
+    private var migrationNeeded = false
+
+    @Published var homepage: String { didSet { persist() } }
+    @Published var searchEngine: String { didSet { persist() } }
+    @Published var newTabMode: String { didSet { persist() } }
+    @Published var startupMode: String { didSet { persist() } }
+    @Published var theme: String { didSet { persist() } }
+    @Published var zoom: Double { didSet { persist() } }
+    @Published var downloadFolder: String { didSet { persist() } }
+    @Published var dinoBest: Int { didSet { persist() } }
+    @Published var safeBrowsingEnabled: Bool { didSet { persist() } }
+    @Published var safeBrowsingAPIKey: String { didSet { persist() } }
+
+    private init() {
+        let defaults = UserDefaults.standard
+        let legacyKeys = Self.legacyKeys
+        let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Delta", isDirectory: true)
+        preferencesURL = directory.appendingPathComponent("preferences.enc")
+        var values = SavedValues(
+            homepage: defaults.string(forKey: "delta.homepage") ?? "https://www.google.com",
+            searchEngine: defaults.string(forKey: "delta.searchEngine") ?? "Google",
+            newTabMode: defaults.string(forKey: "delta.newTabMode") ?? "home",
+            startupMode: defaults.string(forKey: "delta.startupMode") ?? "restore",
+            theme: defaults.string(forKey: "delta.theme") ?? "Системная",
+            zoom: defaults.object(forKey: "delta.zoom") == nil
+                ? 1.0 : defaults.double(forKey: "delta.zoom").clamped(to: 0.8...1.2, fallback: 1.0),
+            downloadFolder: defaults.string(forKey: "delta.downloadFolder") ?? NSHomeDirectory() + "/Downloads",
+            dinoBest: max(0, defaults.integer(forKey: "delta.dinoBest")),
+            safeBrowsingEnabled: defaults.object(forKey: "delta.safeBrowsingEnabled") as? Bool ?? true,
+            safeBrowsingAPIKey: defaults.string(forKey: "delta.safeBrowsingAPIKey") ?? ""
+        )
+
+        if FileManager.default.fileExists(atPath: preferencesURL.path) {
+            do {
+                let data = try Data(contentsOf: preferencesURL)
+                guard let plaintext = try LocalStateCipher.open(data, purpose: "browser-preferences"),
+                      let saved = try? JSONDecoder().decode(SavedValues.self, from: plaintext) else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+                values = saved
+                migrationNeeded = legacyKeys.contains { defaults.object(forKey: $0) != nil }
+            } catch {
+                canPersist = false
+                NSLog("Delta could not decrypt browser preferences; existing data will be preserved: %@",
+                      error.localizedDescription)
+            }
+        } else {
+            migrationNeeded = legacyKeys.contains { defaults.object(forKey: $0) != nil }
+        }
+
+        homepage = values.homepage
+        searchEngine = values.searchEngine
+        newTabMode = values.newTabMode
+        startupMode = values.startupMode
+        theme = values.theme
+        zoom = values.zoom
+        downloadFolder = values.downloadFolder
+        dinoBest = values.dinoBest
+        safeBrowsingEnabled = values.safeBrowsingEnabled
+        safeBrowsingAPIKey = values.safeBrowsingAPIKey
+        ready = true
+        if migrationNeeded && canPersist { persist() }
+    }
+
+    private func persist() {
+        guard ready, canPersist else { return }
+        let values = SavedValues(
+            homepage: homepage,
+            searchEngine: searchEngine,
+            newTabMode: newTabMode,
+            startupMode: startupMode,
+            theme: theme,
+            zoom: zoom,
+            downloadFolder: downloadFolder,
+            dinoBest: dinoBest,
+            safeBrowsingEnabled: safeBrowsingEnabled,
+            safeBrowsingAPIKey: safeBrowsingAPIKey
+        )
+        do {
+            let directory = preferencesURL.deletingLastPathComponent()
+            try FileManager.default.createDirectory(
+                at: directory,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+            let plaintext = try JSONEncoder().encode(values)
+            try LocalStateCipher.seal(plaintext, purpose: "browser-preferences")
+                .write(to: preferencesURL, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: preferencesURL.path)
+            if migrationNeeded {
+                for key in Self.legacyKeys {
+                    defaults.removeObject(forKey: key)
+                }
+                migrationNeeded = false
+            }
+        } catch {
+            canPersist = false
+            NSLog("Delta could not save encrypted browser preferences: %@", error.localizedDescription)
+        }
+    }
+}
+
+private extension Double {
+    func clamped(to range: ClosedRange<Double>, fallback: Double) -> Double {
+        isFinite ? min(max(self, range.lowerBound), range.upperBound) : fallback
+    }
+}
 
 struct BrowserItem: Identifiable, Codable, Equatable {
     var id = UUID()
@@ -38,6 +235,8 @@ final class BrowserTab: ObservableObject, Identifiable {
     @Published var isOffline = false
     @Published var favicon: NSImage?
     @Published var loadError: String?
+    var allowedLocalFileURL: URL?
+    var safeBrowsingOverrideURL: URL?
 
     init() {
         let configuration = WKWebViewConfiguration()
@@ -96,6 +295,10 @@ final class BrowserStore: ObservableObject {
 
     private var tabSubscriptions: [UUID: AnyCancellable] = [:]
     private let defaults = UserDefaults.standard
+    private let privateStateURL: URL
+    private var privateState: [String: Data] = [:]
+    private var privateStateCanPersist = true
+    private let preferences = BrowserPreferences.shared
     private let pathMonitor = NWPathMonitor()
     private let monitorQueue = DispatchQueue(label: "com.delta.browser.network")
     private var networkIsAvailable = true
@@ -106,24 +309,35 @@ final class BrowserStore: ObservableObject {
     }
 
     init() {
-        bookmarks = decode([BrowserItem].self, key: "delta.bookmarks") ?? [
+        let supportDirectory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Delta", isDirectory: true)
+        privateStateURL = supportDirectory.appendingPathComponent("browser-state.json")
+        loadPrivateState()
+        bookmarks = (decode([BrowserItem].self, key: "delta.bookmarks") ?? []).filter(Self.isSafeWebItem).prefix(500).map { $0 }
+        if bookmarks.isEmpty {
+            bookmarks = [
             BrowserItem(title: "Google", url: "https://www.google.com"),
             BrowserItem(title: "YouTube", url: "https://www.youtube.com"),
             BrowserItem(title: "Wikipedia", url: "https://www.wikipedia.org"),
             BrowserItem(title: "GitHub", url: "https://github.com"),
             BrowserItem(title: "Roblox", url: "https://www.roblox.com")
-        ]
-        history = decode([BrowserItem].self, key: "delta.history") ?? []
-        downloads = decode([DownloadItem].self, key: "delta.downloads") ?? []
+            ]
+        }
+        history = (decode([BrowserItem].self, key: "delta.history") ?? []).filter(Self.isSafeWebItem).prefix(1000).map { $0 }
+        downloads = (decode([DownloadItem].self, key: "delta.downloads") ?? []).filter {
+            $0.path.count < 4096 && !$0.path.contains("\0") && $0.name.count < 512
+        }.prefix(500).map { $0 }
         pathMonitor.pathUpdateHandler = { [weak self] path in
             Task { @MainActor in self?.networkIsAvailable = path.status == .satisfied }
         }
         pathMonitor.start(queue: monitorQueue)
 
-        let startupMode = defaults.string(forKey: "delta.startupMode") ?? "restore"
-        let savedTabs = startupMode == "restore" ? (defaults.stringArray(forKey: "delta.openTabs") ?? []) : []
+        let startupMode = preferences.startupMode
+        let savedTabs = startupMode == "restore"
+            ? (decode([String].self, key: "delta.openTabs") ?? []).filter(Self.isRestorable).prefix(20)
+            : []
         if !savedTabs.isEmpty {
-            for url in savedTabs.prefix(20) {
+            for url in savedTabs.prefix(20) where Self.isRestorable(url) {
                 if url == "about" {
                     let tab = BrowserTab()
                     register(tab)
@@ -138,7 +352,7 @@ final class BrowserStore: ObservableObject {
         } else {
             newTab()
             if startupMode == "homepage" {
-                navigate(defaults.string(forKey: "delta.homepage") ?? "https://www.google.com")
+                navigate(preferences.homepage)
             }
         }
     }
@@ -148,7 +362,7 @@ final class BrowserStore: ObservableObject {
         register(tab)
         if let initialAddress {
             navigate(initialAddress, in: tab)
-        } else if defaults.string(forKey: "delta.newTabMode") == "about" {
+        } else if preferences.newTabMode == "about" {
             showAbout(in: tab)
         }
         persistOpenTabs()
@@ -208,7 +422,7 @@ final class BrowserStore: ObservableObject {
             destination = parsed
         } else {
             let query = text.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? text
-            let engine = defaults.string(forKey: "delta.searchEngine") ?? "Google"
+            let engine = preferences.searchEngine
             let base: String
             switch engine {
             case "DuckDuckGo": base = "https://duckduckgo.com/?q="
@@ -240,6 +454,11 @@ final class BrowserStore: ObservableObject {
             documentOpenError = "Файл не найден или у Delta нет прав на его чтение."
             return
         }
+        guard let fileSize = try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+              fileSize <= 10 * 1024 * 1024 else {
+            documentOpenError = "HTML-файл должен быть не больше 10 МиБ."
+            return
+        }
 
         let tab = existingTab ?? BrowserTab()
         if existingTab == nil { register(tab) }
@@ -249,12 +468,13 @@ final class BrowserStore: ObservableObject {
         tab.loadError = nil
         tab.title = "Загрузка…"
         tab.address = fileURL.absoluteString
-        tab.webView.loadFileURL(fileURL, allowingReadAccessTo: fileURL.deletingLastPathComponent())
+        tab.allowedLocalFileURL = fileURL
+        tab.webView.loadFileURL(fileURL, allowingReadAccessTo: fileURL)
         persistOpenTabs()
     }
 
     func showHome(in tab: BrowserTab? = nil) {
-        navigate(defaults.string(forKey: "delta.homepage") ?? "https://www.google.com", in: tab)
+        navigate(preferences.homepage, in: tab)
     }
 
     func showAbout(in tab: BrowserTab) {
@@ -328,16 +548,17 @@ final class BrowserStore: ObservableObject {
     }
 
     func recordVisit(_ tab: BrowserTab) {
-        guard !tab.address.isEmpty, !tab.isHome, !tab.isAbout, !tab.isOffline else { return }
+        guard !tab.address.isEmpty, !tab.isHome, !tab.isAbout, !tab.isOffline,
+              Self.isSafeWebURL(tab.address) else { return }
         let item = BrowserItem(title: tab.title, url: tab.address)
-        history.insert(item, at: 0)
+        history.insert(BrowserItem(title: String(item.title.prefix(512)), url: item.url, date: item.date), at: 0)
         history = Array(history.prefix(1000))
         persist(history, key: "delta.history")
     }
 
     func addBookmark(url: String, title: String) {
-        guard !url.isEmpty, !bookmarks.contains(where: { $0.url == url }) else { return }
-        bookmarks.insert(BrowserItem(title: title, url: url), at: 0)
+        guard Self.isSafeWebURL(url), !bookmarks.contains(where: { $0.url == url }) else { return }
+        bookmarks.insert(BrowserItem(title: String(title.prefix(512)), url: url), at: 0)
         persist(bookmarks, key: "delta.bookmarks")
     }
 
@@ -361,10 +582,10 @@ final class BrowserStore: ObservableObject {
             guard !tab.isOffline else { return nil }
             if tab.isAbout { return "about" }
             if tab.isHome { return "delta://home" }
-            guard !tab.address.isEmpty else { return nil }
+            guard Self.isRestorable(tab.address) else { return nil }
             return tab.address
         }
-        defaults.set(urls, forKey: "delta.openTabs")
+        persist(urls, key: "delta.openTabs")
     }
 
     func updateDownload(_ item: DownloadItem) {
@@ -377,19 +598,33 @@ final class BrowserStore: ObservableObject {
     }
 
     func openDownloadsFolder() {
-        let path = defaults.string(forKey: "delta.downloadFolder") ?? NSHomeDirectory() + "/Downloads"
+        let path = preferences.downloadFolder
         NSWorkspace.shared.open(URL(fileURLWithPath: path, isDirectory: true))
     }
 
     func openDownload(_ item: DownloadItem) {
-        NSWorkspace.shared.open(URL(fileURLWithPath: item.path))
+        let folder = URL(fileURLWithPath: preferences.downloadFolder)
+            .standardizedFileURL.resolvingSymlinksInPath()
+        let file = URL(fileURLWithPath: item.path).standardizedFileURL.resolvingSymlinksInPath()
+        guard item.isComplete, file.path.hasPrefix(folder.path + "/"),
+              FileManager.default.fileExists(atPath: file.path) else {
+            NSLog("Delta refused to open an invalid saved download path: %@", item.path)
+            return
+        }
+        NSWorkspace.shared.open(file)
     }
 
     private func persist<T: Encodable>(_ value: T, key: String) {
+        guard privateStateCanPersist else {
+            NSLog("Delta skipped saving %@ because encrypted browser state is unavailable", key)
+            return
+        }
         do {
-            defaults.set(try JSONEncoder().encode(value), forKey: key)
+            privateState[key] = try JSONEncoder().encode(value)
+            try savePrivateState()
         } catch {
-            NSLog("Delta could not save %@: %@", key, error.localizedDescription)
+            privateStateCanPersist = false
+            NSLog("Delta could not save private browser data %@: %@", key, error.localizedDescription)
         }
     }
 
@@ -402,13 +637,98 @@ final class BrowserStore: ObservableObject {
     }
 
     private func decode<T: Decodable>(_ type: T.Type, key: String) -> T? {
-        guard let data = defaults.data(forKey: key) else { return nil }
+        guard let data = privateState[key] else { return nil }
         do {
             return try JSONDecoder().decode(type, from: data)
         } catch {
             NSLog("Delta could not load %@: %@", key, error.localizedDescription)
             return nil
         }
+    }
+
+    private static func isSafeWebItem(_ item: BrowserItem) -> Bool {
+        item.title.count <= 512 && item.url.count <= 4096 && isSafeWebURL(item.url)
+    }
+
+    private static func isSafeWebURL(_ value: String) -> Bool {
+        guard let url = URL(string: value), let scheme = url.scheme?.lowercased(),
+              ["http", "https"].contains(scheme), url.host != nil,
+              url.user == nil, url.password == nil, value.count <= 4096 else {
+            return false
+        }
+        return true
+    }
+
+    private static func isRestorable(_ value: String) -> Bool {
+        isSafeWebURL(value) || value == "about" || value == "about:blank" || value == "delta://home"
+    }
+
+    private func loadPrivateState() {
+        let directory = privateStateURL.deletingLastPathComponent()
+        do {
+            try FileManager.default.createDirectory(
+                at: directory,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+            var legacyState: [String: Data] = [:]
+            if FileManager.default.fileExists(atPath: privateStateURL.path) {
+                let values = try privateStateURL.resourceValues(forKeys: [.isSymbolicLinkKey])
+                guard values.isSymbolicLink != true else {
+                    throw CocoaError(.fileReadUnsupportedScheme)
+                }
+                let attributes = try FileManager.default.attributesOfItem(atPath: privateStateURL.path)
+                guard attributes[.type] as? FileAttributeType == .typeRegular else {
+                    throw CocoaError(.fileReadUnsupportedScheme)
+                }
+                guard ((attributes[.size] as? NSNumber)?.intValue ?? 0) <= 8 * 1024 * 1024 + 128 else {
+                    throw CocoaError(.fileReadTooLarge)
+                }
+                let storedData = try Data(contentsOf: privateStateURL)
+                let plaintext = try LocalStateCipher.open(storedData, purpose: "browser-state")
+                privateState = try JSONDecoder().decode(
+                    [String: Data].self,
+                    from: plaintext ?? storedData
+                )
+                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: privateStateURL.path)
+                if plaintext == nil { try savePrivateState() }
+                for key in ["delta.bookmarks", "delta.history", "delta.downloads", "delta.openTabs"] {
+                    defaults.removeObject(forKey: key)
+                }
+            } else {
+                for key in ["delta.bookmarks", "delta.history", "delta.downloads"] {
+                    if let data = defaults.data(forKey: key) { legacyState[key] = data }
+                }
+                if let tabs = defaults.stringArray(forKey: "delta.openTabs") {
+                    legacyState["delta.openTabs"] = try JSONEncoder().encode(tabs)
+                }
+                privateState = legacyState
+                if !legacyState.isEmpty { try savePrivateState() }
+                for key in ["delta.bookmarks", "delta.history", "delta.downloads", "delta.openTabs"] {
+                    defaults.removeObject(forKey: key)
+                }
+            }
+        } catch {
+            privateStateCanPersist = false
+            NSLog("Delta could not load private browser state: %@", error.localizedDescription)
+            privateState = [:]
+        }
+    }
+
+    private func savePrivateState() throws {
+        guard privateStateCanPersist else {
+            throw CocoaError(.fileReadNoPermission)
+        }
+        let directory = privateStateURL.deletingLastPathComponent()
+        let plaintext = try JSONEncoder().encode(privateState)
+        guard plaintext.count <= 8 * 1024 * 1024 else {
+            throw CocoaError(.fileWriteOutOfSpace)
+        }
+        try LocalStateCipher.seal(plaintext, purpose: "browser-state")
+            .write(to: privateStateURL, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: privateStateURL.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
     }
 }
 
@@ -417,6 +737,7 @@ final class BrowserWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate,
     weak var store: BrowserStore?
     weak var tab: BrowserTab?
     private var activeDownloads: [ObjectIdentifier: DownloadItem] = [:]
+    private var safeBrowsingGeneration: UInt64 = 0
 
     init(store: BrowserStore, tab: BrowserTab) {
         self.store = store
@@ -487,15 +808,103 @@ final class BrowserWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate,
         tab?.syncNavigationState()
     }
 
+    private var interstitialURL: URL?
+
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
-                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-        decisionHandler(.allow)
+                 preferences: WKWebpagePreferences,
+                 decisionHandler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void) {
+        safeBrowsingGeneration &+= 1
+        let generation = safeBrowsingGeneration
+        guard let url = navigationAction.request.url else {
+            decisionHandler(.cancel, preferences)
+            return
+        }
+        if url.scheme == "delta-safe" {
+            decisionHandler(.cancel, preferences)
+            if url.host == "proceed", let target = interstitialURL {
+                interstitialURL = nil
+                tab?.safeBrowsingOverrideURL = target
+                webView.load(URLRequest(url: target))
+            } else if url.host == "back" {
+                interstitialURL = nil
+                if webView.canGoBack { webView.goBack() } else { webView.loadHTMLString("", baseURL: nil) }
+            }
+            return
+        }
+        if url.isFileURL {
+            let fileURL = url.standardizedFileURL
+            let explicitlyOpened = tab?.allowedLocalFileURL?.standardizedFileURL == fileURL
+            let reloadingSameFile = webView.url?.standardizedFileURL == fileURL
+            guard explicitlyOpened || reloadingSameFile,
+                  ["html", "htm", "xhtml"].contains(fileURL.pathExtension.lowercased()) else {
+                decisionHandler(.cancel, preferences)
+                return
+            }
+            tab?.allowedLocalFileURL = nil
+            preferences.allowsContentJavaScript = false
+            decisionHandler(.allow, preferences)
+            return
+        }
+        guard url.scheme?.lowercased() == "https" || url.scheme?.lowercased() == "http" ||
+                url.absoluteString == "about:blank" else {
+            decisionHandler(.cancel, preferences)
+            return
+        }
+        preferences.allowsContentJavaScript = url.absoluteString != "about:blank"
+        guard navigationAction.targetFrame?.isMainFrame != false,
+              url.scheme == "http" || url.scheme == "https",
+              let tab,
+              BrowserPreferences.shared.safeBrowsingEnabled,
+              tab.safeBrowsingOverrideURL != url else {
+            if tab?.safeBrowsingOverrideURL == url { tab?.safeBrowsingOverrideURL = nil }
+            decisionHandler(.allow, preferences)
+            return
+        }
+        let configuredKey = BrowserPreferences.shared.safeBrowsingAPIKey
+        let apiKey = ProcessInfo.processInfo.environment["DELTA_SAFE_BROWSING_API_KEY"]
+            .flatMap { $0.isEmpty ? nil : $0 } ?? configuredKey
+        guard !apiKey.isEmpty else {
+            decisionHandler(.allow, preferences)
+            return
+        }
+        decisionHandler(.cancel, preferences)
+        Task {
+            let threat = await SafeBrowsingChecker.shared.check(url, apiKey: apiKey)
+            guard generation == safeBrowsingGeneration else { return }
+            guard let threat else {
+                tab.safeBrowsingOverrideURL = url
+                webView.load(URLRequest(url: url))
+                return
+            }
+            interstitialURL = url
+            let escapedURL = Self.escapeHTML(url.absoluteString)
+            let threatLabel = Self.escapeHTML(threat)
+            let html = """
+            <!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+            <style>body{margin:0;background:#171214;color:#f8eeee;font:16px system-ui;display:grid;place-items:center;min-height:100vh}
+            main{max-width:620px;padding:36px;border:1px solid #63333a;border-radius:20px;background:#24191c}
+            h1{color:#ff737f}p{line-height:1.55;color:#e4d7da}code{overflow-wrap:anywhere;color:#ffc1c7}
+            a{display:inline-block;margin:12px 10px 0 0;padding:12px 18px;border-radius:10px;background:#d83b4c;color:white;text-decoration:none}
+            a.secondary{background:#49373b}</style><main><h1>Опасный сайт заблокирован</h1>
+            <p>Delta Safe Browsing обнаружил угрозу: <b>\(threatLabel)</b>.</p><p><code>\(escapedURL)</code></p>
+            <a href="delta-safe://back">Вернуться в безопасное место</a>
+            <a class="secondary" href="delta-safe://proceed">Продолжить (небезопасно)</a></main>
+            """
+            webView.loadHTMLString(html, baseURL: nil)
+        }
+    }
+
+    private static func escapeHTML(_ value: String) -> String {
+        value.replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
+            .replacingOccurrences(of: "'", with: "&#39;")
     }
 
     func download(_ download: WKDownload, decideDestinationUsing response: URLResponse,
                   suggestedFilename: String, completionHandler: @escaping (URL?) -> Void) {
-        let defaults = UserDefaults.standard
-        let folder = defaults.string(forKey: "delta.downloadFolder") ?? NSHomeDirectory() + "/Downloads"
+        let folder = BrowserPreferences.shared.downloadFolder
         let directory = URL(fileURLWithPath: folder, isDirectory: true)
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

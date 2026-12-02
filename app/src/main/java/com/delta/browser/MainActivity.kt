@@ -18,10 +18,12 @@ import android.webkit.DownloadListener
 import android.webkit.URLUtil
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
+import android.webkit.WebResourceResponse
 import android.webkit.WebResourceRequest
 import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.webkit.SafeBrowsingResponse
 import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -86,6 +88,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.lightColorScheme
@@ -129,6 +132,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import java.io.FileNotFoundException
+import java.io.ByteArrayOutputStream
+import java.nio.charset.StandardCharsets
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
@@ -140,7 +145,9 @@ import kotlinx.coroutines.withContext
 private const val HOME_URL = "delta://home"
 private const val OFFLINE_URL = "delta://offline"
 private const val DINO_ASSET_URL = "https://appassets.androidplatform.net/assets/dino.html"
+private const val LOCAL_DOCUMENT_BASE_URL = "https://appassets.androidplatform.net/local-document/"
 private const val LOG_TAG = "DeltaBrowser"
+private const val MAX_LOCAL_HTML_BYTES = 10 * 1024 * 1024
 
 class MainActivity : ComponentActivity() {
     private val pendingUri = mutableStateOf<Uri?>(null)
@@ -227,8 +234,23 @@ private fun DeltaBrowserApp(
         scope.launch {
             try {
                 val html = withContext(Dispatchers.IO) {
-                    context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                    val input = context.contentResolver.openInputStream(uri)
                         ?: throw FileNotFoundException("Cannot read selected HTML file")
+                    input.use { stream ->
+                        val output = ByteArrayOutputStream()
+                        val buffer = ByteArray(8192)
+                        var total = 0
+                        while (true) {
+                            val count = stream.read(buffer)
+                            if (count < 0) break
+                            total += count
+                            if (total > MAX_LOCAL_HTML_BYTES) {
+                                throw IllegalArgumentException("HTML document exceeds 10 MiB.")
+                            }
+                            output.write(buffer, 0, count)
+                        }
+                        String(output.toByteArray(), StandardCharsets.UTF_8)
+                    }
                 }
                 var tab = tabs.firstOrNull { it.id == currentTabId }
                 if (tab == null) {
@@ -283,7 +305,6 @@ private fun DeltaBrowserApp(
         val tab = tabs.firstOrNull { it.id == tabId } ?: return
         val destination = when {
             raw == HOME_URL || raw == OFFLINE_URL -> raw
-            raw.startsWith("content://", true) || raw.startsWith("file://", true) -> raw
             else -> BrowserUrlResolver.resolve(raw, preferences.searchEngine)
         }
         if (destination.isBlank()) return
@@ -351,6 +372,7 @@ private fun DeltaBrowserApp(
     fun createTabWebView(tabId: Long): WebView = createBrowserWebView(
         context = context,
         tabId = tabId,
+        safeBrowsingEnabled = preferences.safeBrowsingEnabled,
         onLocation = { id, url ->
             val actualUrl = if (url.startsWith(DINO_ASSET_URL)) OFFLINE_URL else url
             updateTab(tabs, id, actualUrl, if (actualUrl == OFFLINE_URL) "Нет подключения" else url)
@@ -645,15 +667,20 @@ private fun DeltaBrowserApp(
                                             val html = documentHtml[browserTab.id]
                                             if (html != null && !loadedDocuments.contains(browserTab.id)) {
                                                 loadedDocuments.add(browserTab.id)
+                                                view.settings.javaScriptEnabled = false
                                                 view.loadDataWithBaseURL(
-                                                    browserTab.url,
+                                                    LOCAL_DOCUMENT_BASE_URL,
                                                     html,
                                                     "text/html",
                                                     "UTF-8",
-                                                    browserTab.url
+                                                    null
                                                 )
                                             }
                                         } else if (view.url != target) {
+                                            view.settings.javaScriptEnabled =
+                                                browserTab.url == OFFLINE_URL ||
+                                                    browserTab.url.startsWith("http://", true) ||
+                                                    browserTab.url.startsWith("https://", true)
                                             view.loadUrl(target)
                                         }
                                     }
@@ -838,6 +865,9 @@ private fun DeltaBrowserApp(
                 onPreferencesChange = {
                     preferences = it
                     store.savePreferences(it)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        webViews.values.forEach { webView -> webView.settings.safeBrowsingEnabled = it.safeBrowsingEnabled }
+                    }
                 },
                 onClearHistory = {
                     history.clear()
@@ -875,6 +905,7 @@ private fun displayName(context: Context, uri: Uri): String {
 private fun createBrowserWebView(
     context: Context,
     tabId: Long,
+    safeBrowsingEnabled: Boolean,
     onLocation: (Long, String) -> Unit,
     onTitle: (Long, String) -> Unit,
     onPageFinished: (Long, String, String) -> Unit,
@@ -892,13 +923,16 @@ private fun createBrowserWebView(
     settings.javaScriptCanOpenWindowsAutomatically = false
     settings.setSupportMultipleWindows(false)
     settings.allowFileAccess = false
-    settings.allowContentAccess = true
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) settings.safeBrowsingEnabled = true
+    settings.allowFileAccessFromFileURLs = false
+    settings.allowUniversalAccessFromFileURLs = false
+    settings.allowContentAccess = false
+    settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) settings.safeBrowsingEnabled = safeBrowsingEnabled
     val assetLoader = WebViewAssetLoader.Builder()
         .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(context))
         .build()
     CookieManager.getInstance().setAcceptCookie(true)
-    CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+    CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
     webChromeClient = object : WebChromeClient() {
         override fun onReceivedTitle(view: WebView, title: String?) {
             onTitle(tabId, title.orEmpty())
@@ -909,14 +943,56 @@ private fun createBrowserWebView(
         }
     }
     webViewClient = object : WebViewClient() {
-        override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest) =
-            assetLoader.shouldInterceptRequest(request.url)
+        override fun onSafeBrowsingHit(
+            view: WebView,
+            request: WebResourceRequest,
+            threatType: Int,
+            callback: SafeBrowsingResponse
+        ) {
+            val threat = when (threatType) {
+                SAFE_BROWSING_THREAT_MALWARE -> "вредоносное ПО"
+                SAFE_BROWSING_THREAT_PHISHING -> "фишинг"
+                SAFE_BROWSING_THREAT_UNWANTED_SOFTWARE -> "нежелательное ПО"
+                SAFE_BROWSING_THREAT_BILLING -> "небезопасный контент"
+                else -> "потенциальная угроза"
+            }
+            android.app.AlertDialog.Builder(context)
+                .setTitle("Опасный сайт заблокирован")
+                .setMessage("Android Safe Browsing обнаружил $threat на сайте:\n${request.url}")
+                .setPositiveButton("Вернуться в безопасное место") { _, _ ->
+                    callback.backToSafety(true)
+                }
+                .setNegativeButton("Продолжить (небезопасно)") { _, _ ->
+                    callback.proceed(true)
+                }
+                .setOnCancelListener { callback.backToSafety(true) }
+                .show()
+        }
+
+        override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+            val url = request.url
+            if (url.host == "appassets.androidplatform.net" &&
+                url.path?.startsWith("/assets/") != true
+            ) {
+                return WebResourceResponse(
+                    "text/plain", "UTF-8", 403, "Blocked", emptyMap<String, String>(), null
+                )
+            }
+            return assetLoader.shouldInterceptRequest(url)
+        }
 
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
             val url = request.url.toString()
-            if (request.isForMainFrame && url.startsWith("about:", true)) return false
             val scheme = request.url.scheme?.lowercase(Locale.ROOT)
-            if (scheme == "http" || scheme == "https" || scheme == "file" || scheme == "content") return false
+            if (request.isForMainFrame && scheme in setOf("http", "https")) {
+                view.settings.javaScriptEnabled = true
+                return false
+            }
+            if (request.isForMainFrame && scheme == "about" && url.equals("about:blank", true)) {
+                view.settings.javaScriptEnabled = false
+                return false
+            }
+            if (scheme == "file" || scheme == "content" || scheme == "javascript") return true
             if (scheme != null) {
                 runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, request.url)) }
                     .onFailure { Toast.makeText(context, "Нет приложения для этой ссылки", Toast.LENGTH_SHORT).show() }
@@ -927,10 +1003,13 @@ private fun createBrowserWebView(
 
         override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
             onLoading(true, 0)
-            if (!url.startsWith(DINO_ASSET_URL)) onLocation(tabId, url)
+            if (!url.startsWith(DINO_ASSET_URL) && !url.startsWith(LOCAL_DOCUMENT_BASE_URL)) {
+                onLocation(tabId, url)
+            }
         }
 
         override fun onPageFinished(view: WebView, url: String) {
+            if (url.startsWith(LOCAL_DOCUMENT_BASE_URL)) return
             onPageFinished(tabId, view.title.orEmpty(), url)
         }
 
@@ -1275,6 +1354,24 @@ private fun SettingsDialog(
                 }
                 item {
                     Text("Приватность", color = MaterialTheme.colorScheme.primary)
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("Delta Safe Browsing")
+                        Switch(
+                            checked = preferences.safeBrowsingEnabled,
+                            onCheckedChange = {
+                                onPreferencesChange(preferences.copy(safeBrowsingEnabled = it))
+                            }
+                        )
+                    }
+                    Text(
+                        "Используется встроенная защита Android WebView; проверяемые адреса могут передаваться Google.",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                     TextButton(onClick = onClearHistory) { Text("Очистить историю") }
                     TextButton(onClick = onClearSiteData) { Text("Очистить cookies, кэш и данные сайтов") }
                 }

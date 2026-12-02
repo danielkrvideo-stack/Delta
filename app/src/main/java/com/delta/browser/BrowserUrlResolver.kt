@@ -22,8 +22,7 @@ internal object BrowserUrlResolver {
         val scheme = Regex("^[a-zA-Z][a-zA-Z0-9+.-]*:")
         if (scheme.containsMatchIn(value)) {
             if (value.startsWith("https://", true) ||
-                value.startsWith("http://", true) ||
-                value.startsWith("file://", true)
+                value.startsWith("http://", true)
             ) return value
             val hostWithOptionalPort = Regex("^(?:localhost|[\\w.-]+)(?::\\d+)?(?:/|$)", RegexOption.IGNORE_CASE)
             if (!hostWithOptionalPort.containsMatchIn(value)) return searchBase + encoded

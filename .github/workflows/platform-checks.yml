@@ -14,18 +14,26 @@ jobs:
   macos-intel:
     runs-on: macos-15-intel
     timeout-minutes: 10
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
       - name: Build macOS application
         run: swift build -c release --arch x86_64
 
   windows-x64:
     runs-on: windows-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
       - name: Set up .NET
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@v6.1.0
         with:
           dotnet-version: 8.0.x
       - name: Build Windows x64 application
@@ -45,12 +53,16 @@ jobs:
   linux-x64:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
       - name: Install GTK, WebKitGTK, and headless display
         run: |
           sudo apt-get update
-          sudo apt-get install -y python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1 libwebkit2gtk-4.1-0 xvfb
+          sudo apt-get install -y python3-gi python3-cryptography gir1.2-gtk-3.0 gir1.2-webkit2-4.1 libwebkit2gtk-4.1-0 xvfb
       - name: Check Python syntax
         run: /usr/bin/python3 -m py_compile Platforms/Linux/delta.py
       - name: Launch browser and verify core behavior

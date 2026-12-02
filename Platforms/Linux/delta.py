@@ -1,12 +1,23 @@
 #!/usr/bin/env python3
 import json
 import html
+import math
 import os
+import secrets
+import stat
+import subprocess
 import sys
+import tempfile
+import threading
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote, unquote, urlparse
+
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.exceptions import InvalidTag
 
 import gi
 gi.require_version("Gtk", "3.0")
@@ -22,7 +33,15 @@ DATA_HOME = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) 
 CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "delta"
 CACHE_HOME = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "delta"
 STATE_PATH = CONFIG_HOME / "browser-state.json"
+KEY_PATH = CONFIG_HOME / ".state-key"
+ENCRYPTION_HEADER = b"DELTA-AESGCM-1\n"
+ENCRYPTION_AAD = b"com.delta.browser:browser-state:v1"
 _SHARED_STATE = None
+_STATE_READ_ONLY = False
+_ENCRYPTED_STATE_PRESENT = False
+_STATE_KEY = None
+_SAFE_BROWSING_CACHE = {}
+_SAFE_BROWSING_CACHE_LOCK = threading.Lock()
 _SHARED_CONTEXT = None
 _SHARED_DATA_MANAGER = None
 _WINDOWS = []
@@ -36,31 +55,282 @@ DEFAULT_BOOKMARKS = [
 ]
 
 
+def ensure_private_directory(path):
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(path, 0o700)
+
+
+def _read_fallback_key():
+    descriptor = os.open(KEY_PATH, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_size != 32:
+            raise ValueError("state encryption key is not a valid regular file")
+        os.fchmod(descriptor, 0o600)
+        with os.fdopen(descriptor, "rb") as key_file:
+            descriptor = -1
+            return key_file.read(33)
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+
+
+def _keyring_key():
+    try:
+        result = subprocess.run(
+            ["secret-tool", "lookup", "application", APP_ID, "purpose", "browser-state"],
+            check=False, capture_output=True, text=True, timeout=3,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    try:
+        key = bytes.fromhex(result.stdout.strip())
+        return key if len(key) == 32 else None
+    except ValueError:
+        return None
+
+
+def _store_keyring_key(key):
+    try:
+        result = subprocess.run(
+            ["secret-tool", "store", "--label=Delta browser state encryption key",
+             "application", APP_ID, "purpose", "browser-state"],
+            input=key.hex(), check=False, capture_output=True, text=True, timeout=3,
+        )
+        return result.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def state_encryption_key(allow_create):
+    global _STATE_KEY
+    if _STATE_KEY is not None:
+        return _STATE_KEY
+    ensure_private_directory(CONFIG_HOME)
+    try:
+        _STATE_KEY = _read_fallback_key()
+        if len(_STATE_KEY) != 32:
+            raise ValueError("state encryption key has an invalid length")
+        return _STATE_KEY
+    except FileNotFoundError:
+        pass
+
+    _STATE_KEY = _keyring_key()
+    if _STATE_KEY is not None:
+        return _STATE_KEY
+    if not allow_create:
+        raise RuntimeError("encrypted browser state exists but its key is unavailable")
+
+    key = secrets.token_bytes(32)
+    if _store_keyring_key(key):
+        _STATE_KEY = key
+        return key
+
+    descriptor = os.open(
+        KEY_PATH,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
+    try:
+        os.fchmod(descriptor, 0o600)
+        with os.fdopen(descriptor, "wb") as key_file:
+            descriptor = -1
+            key_file.write(key)
+            key_file.flush()
+            os.fsync(key_file.fileno())
+    except Exception:
+        if descriptor >= 0:
+            os.close(descriptor)
+        raise
+    _STATE_KEY = key
+    return key
+
+
+def valid_saved_url(value, allow_local=False):
+    if not isinstance(value, str) or not value or len(value) > 4096 \
+            or any(ord(char) < 0x20 for char in value):
+        return False
+    try:
+        parsed = urlparse(value)
+        if parsed.scheme in ("http", "https"):
+            if not parsed.hostname or parsed.username is not None or parsed.password is not None:
+                return False
+            port = parsed.port
+            return port is None or 1 <= port <= 65535
+    except ValueError:
+        return False
+    if value.lower() in ("about", "about:blank"):
+        return True
+    if allow_local and parsed.scheme == "file":
+        path = Path(unquote(parsed.path))
+        try:
+            return path.suffix.lower() in (".html", ".htm", ".xhtml") and path.is_file() \
+                and path.stat().st_size <= 10 * 1024 * 1024
+        except (OSError, ValueError):
+            return False
+    return False
+
+
 def load_state():
-    global _SHARED_STATE
+    global _SHARED_STATE, _STATE_READ_ONLY, _ENCRYPTED_STATE_PRESENT
     if _SHARED_STATE is not None:
         return _SHARED_STATE
+    ensure_private_directory(CONFIG_HOME)
+    migrate_plaintext_state = False
     try:
-        state = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+        descriptor = os.open(STATE_PATH, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            metadata = os.fstat(descriptor)
+            if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > 4 * 1024 * 1024 + 128:
+                raise ValueError("browser state is not a regular file or exceeds 4 MiB")
+            os.fchmod(descriptor, 0o600)
+            with os.fdopen(descriptor, "rb") as state_file:
+                descriptor = -1
+                state_data = state_file.read()
+        finally:
+            if descriptor >= 0:
+                os.close(descriptor)
+        if state_data.startswith(ENCRYPTION_HEADER):
+            _ENCRYPTED_STATE_PRESENT = True
+            nonce_and_ciphertext = state_data[len(ENCRYPTION_HEADER):]
+            if len(nonce_and_ciphertext) < 12 + 16:
+                raise InvalidTag("encrypted browser state is truncated")
+            try:
+                state_data = AESGCM(state_encryption_key(allow_create=False)).decrypt(
+                    nonce_and_ciphertext[:12],
+                    nonce_and_ciphertext[12:],
+                    ENCRYPTION_AAD,
+                )
+            except (RuntimeError, OSError, ValueError, InvalidTag):
+                _STATE_READ_ONLY = True
+                raise
+        else:
+            migrate_plaintext_state = True
+        if len(state_data) > 4 * 1024 * 1024:
+            raise ValueError("decrypted browser state exceeds 4 MiB")
+        state = json.loads(state_data.decode("utf-8"))
+        if not isinstance(state, dict):
+            raise ValueError("browser state must be a JSON object")
     except FileNotFoundError:
         state = {}
-    except (OSError, json.JSONDecodeError) as error:
+    except (OSError, UnicodeError, json.JSONDecodeError, ValueError, RuntimeError, InvalidTag) as error:
+        if _ENCRYPTED_STATE_PRESENT or migrate_plaintext_state:
+            _STATE_READ_ONLY = True
         print(f"Delta: cannot read browser state: {error}", file=sys.stderr)
         state = {}
-    state.setdefault("preferences", {})
-    prefs = state["preferences"]
-    prefs.setdefault("homepage", "https://www.google.com")
-    prefs.setdefault("searchEngine", "Google")
-    prefs.setdefault("newTabMode", "home")
-    prefs.setdefault("startupMode", "restore")
-    prefs.setdefault("theme", "System")
-    prefs.setdefault("zoom", 1.0)
-    prefs.setdefault("downloadFolder", str(Path.home() / "Downloads"))
-    state.setdefault("bookmarks", DEFAULT_BOOKMARKS.copy())
-    state.setdefault("history", [])
-    state.setdefault("openTabs", [])
+    raw_preferences = state.get("preferences")
+    prefs = raw_preferences if isinstance(raw_preferences, dict) else {}
+    homepage = prefs.get("homepage")
+    zoom = prefs.get("zoom", 1.0)
+    download_folder = prefs.get("downloadFolder", str(Path.home() / "Downloads"))
+    state["preferences"] = {
+        "homepage": homepage if valid_saved_url(homepage) and urlparse(homepage).scheme in ("http", "https")
+        else "https://www.google.com",
+        "searchEngine": prefs.get("searchEngine")
+        if prefs.get("searchEngine") in ("Google", "Bing", "DuckDuckGo") else "Google",
+        "newTabMode": prefs.get("newTabMode")
+        if prefs.get("newTabMode") in ("home", "about") else "home",
+        "startupMode": prefs.get("startupMode")
+        if prefs.get("startupMode") in ("restore", "homepage", "about") else "restore",
+        "theme": prefs.get("theme") if prefs.get("theme") in ("System", "Light", "Dark") else "System",
+        "zoom": max(0.5, min(float(zoom), 2.0))
+        if isinstance(zoom, (int, float)) and not isinstance(zoom, bool)
+        and _is_finite_zoom(zoom) else 1.0,
+        "downloadFolder": str(Path(download_folder).expanduser())
+        if isinstance(download_folder, str) and "\0" not in download_folder and len(download_folder) <= 4096
+        else str(Path.home() / "Downloads"),
+        "safeBrowsingEnabled": prefs.get("safeBrowsingEnabled", True)
+        if isinstance(prefs.get("safeBrowsingEnabled", True), bool) else True,
+        "safeBrowsingApiKey": prefs.get("safeBrowsingApiKey", "")
+        if isinstance(prefs.get("safeBrowsingApiKey", ""), str)
+        and len(prefs.get("safeBrowsingApiKey", "")) <= 512 else "",
+    }
+    bookmarks = state.get("bookmarks")
+    state["bookmarks"] = [
+        {"title": item["title"][:256], "url": item["url"]}
+        for item in bookmarks[:500]
+        if isinstance(item, dict) and isinstance(item.get("title"), str)
+        and valid_saved_url(item.get("url")) and urlparse(item["url"]).scheme in ("http", "https")
+    ] if isinstance(bookmarks, list) else DEFAULT_BOOKMARKS.copy()
+    history = state.get("history")
+    state["history"] = [
+        {
+            "title": item["title"][:256],
+            "url": item["url"],
+            "date": item.get("date", "")[:128] if isinstance(item.get("date", ""), str) else "",
+        }
+        for item in history[:1000]
+        if isinstance(item, dict) and isinstance(item.get("title"), str)
+        and valid_saved_url(item.get("url")) and urlparse(item["url"]).scheme in ("http", "https")
+    ] if isinstance(history, list) else []
+    tabs = state.get("openTabs")
+    state["openTabs"] = [
+        url for url in tabs[:20] if valid_saved_url(url, allow_local=True)
+    ] if isinstance(tabs, list) else []
     _SHARED_STATE = state
+    if migrate_plaintext_state:
+        try:
+            save_state(state)
+        except OSError as error:
+            _STATE_READ_ONLY = True
+            print(f"Delta: could not encrypt existing browser state: {error}", file=sys.stderr)
     return state
+
+
+def _is_finite_zoom(value):
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
+
+
+def safe_browsing_api_key(preference_key):
+    return os.environ.get("DELTA_SAFE_BROWSING_API_KEY") or preference_key
+
+
+def check_safe_browsing(uri, api_key):
+    now = time.monotonic()
+    with _SAFE_BROWSING_CACHE_LOCK:
+        for expired_uri, cached_entry in list(_SAFE_BROWSING_CACHE.items()):
+            if cached_entry[0] <= now:
+                _SAFE_BROWSING_CACHE.pop(expired_uri, None)
+        cached = _SAFE_BROWSING_CACHE.get(uri)
+        if cached:
+            return cached[1]
+    request_data = json.dumps({
+        "client": {"clientId": "delta-browser", "clientVersion": "1.0"},
+        "threatInfo": {
+            "threatTypes": [
+                "MALWARE", "SOCIAL_ENGINEERING", "UNWANTED_SOFTWARE",
+                "POTENTIALLY_HARMFUL_APPLICATION",
+            ],
+            "platformTypes": ["ANY_PLATFORM"],
+            "threatEntryTypes": ["URL"],
+            "threatEntries": [{"url": uri}],
+        },
+    }).encode("utf-8")
+    endpoint = "https://safebrowsing.googleapis.com/v4/threatMatches:find?key=" + quote(api_key, safe="")
+    request = urllib.request.Request(
+        endpoint, data=request_data, headers={"Content-Type": "application/json"}, method="POST"
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=1.5) as response:
+            if response.status < 200 or response.status >= 300:
+                return None
+            payload = response.read(256 * 1024 + 1)
+            if len(payload) > 256 * 1024:
+                return None
+        data = json.loads(payload)
+        matches = data.get("matches", [])
+        threat = matches[0].get("threatType") if matches and isinstance(matches[0], dict) else None
+        with _SAFE_BROWSING_CACHE_LOCK:
+            _SAFE_BROWSING_CACHE[uri] = (time.monotonic() + 20 * 60, threat)
+        return threat
+    except (OSError, urllib.error.URLError, json.JSONDecodeError, TimeoutError, ValueError) as error:
+        print(f"Delta Safe Browsing lookup failed ({type(error).__name__}); allowing navigation", file=sys.stderr)
+        return None
 
 
 def route_download(context, download):
@@ -69,10 +339,46 @@ def route_download(context, download):
 
 
 def save_state(state):
-    CONFIG_HOME.mkdir(parents=True, exist_ok=True)
-    temporary = STATE_PATH.with_suffix(".tmp")
-    temporary.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-    temporary.replace(STATE_PATH)
+    global _STATE_READ_ONLY, _ENCRYPTED_STATE_PRESENT
+    if _STATE_READ_ONLY:
+        print("Delta: encrypted browser state is unavailable; changes were not saved", file=sys.stderr)
+        return
+    ensure_private_directory(CONFIG_HOME)
+    plaintext = json.dumps(state, ensure_ascii=False, indent=2).encode("utf-8")
+    if len(plaintext) > 4 * 1024 * 1024:
+        raise ValueError("browser state exceeds 4 MiB")
+    try:
+        key = state_encryption_key(allow_create=not _ENCRYPTED_STATE_PRESENT)
+    except (OSError, RuntimeError, ValueError) as error:
+        _STATE_READ_ONLY = True
+        print(f"Delta: could not access the browser-state encryption key: {error}", file=sys.stderr)
+        return
+    nonce = secrets.token_bytes(12)
+    encrypted = ENCRYPTION_HEADER + nonce + AESGCM(key).encrypt(nonce, plaintext, ENCRYPTION_AAD)
+    descriptor, temporary = tempfile.mkstemp(prefix=".browser-state-", dir=CONFIG_HOME)
+    try:
+        os.fchmod(descriptor, 0o600)
+        with os.fdopen(descriptor, "wb") as state_file:
+            descriptor = -1
+            state_file.write(encrypted)
+            state_file.flush()
+            os.fsync(state_file.fileno())
+        os.replace(temporary, STATE_PATH)
+        os.chmod(STATE_PATH, 0o600)
+        _ENCRYPTED_STATE_PRESENT = True
+        directory_descriptor = os.open(CONFIG_HOME, os.O_RDONLY)
+        try:
+            os.fsync(directory_descriptor)
+        finally:
+            os.close(directory_descriptor)
+    except Exception:
+        if descriptor >= 0:
+            os.close(descriptor)
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+        raise
 
 
 def start_page(bookmarks, search_engine):
@@ -110,6 +416,10 @@ class DeltaWindow(Gtk.Window):
         self.set_icon_name("delta")
         self.state = load_state()
         self.webviews = {}
+        self.allowed_local_files = {}
+        self.safe_browsing_overrides = set()
+        self.safe_browsing_warnings = {}
+        self.pending_safe_navigations = {}
         self.downloads = []
         self.closed_tabs = []
         self.context, self.data_manager = self.create_context()
@@ -128,9 +438,11 @@ class DeltaWindow(Gtk.Window):
 
     def create_context(self):
         global _SHARED_CONTEXT, _SHARED_DATA_MANAGER
-        DATA_HOME.mkdir(parents=True, exist_ok=True)
-        CACHE_HOME.mkdir(parents=True, exist_ok=True)
+        ensure_private_directory(DATA_HOME)
+        ensure_private_directory(CACHE_HOME)
         if _SHARED_CONTEXT is None:
+            ensure_private_directory(DATA_HOME / "web-profile")
+            ensure_private_directory(CACHE_HOME / "web-cache")
             _SHARED_DATA_MANAGER = WebKit2.WebsiteDataManager(
                 base_data_directory=str(DATA_HOME / "web-profile"),
                 base_cache_directory=str(CACHE_HOME / "web-cache"),
@@ -294,10 +606,18 @@ class DeltaWindow(Gtk.Window):
 
     @staticmethod
     def is_restorable(url):
-        return url.startswith(("http://", "https://", "file://", "about:"))
+        return url.startswith(("http://", "https://", "about:"))
 
     def new_tab(self, initial_url=None, save=True):
         webview = WebKit2.WebView.new_with_context(self.context)
+        settings = webview.get_settings()
+        for name in (
+            "allow-file-access-from-file-urls",
+            "allow-universal-access-from-file-urls",
+            "allow-running-of-insecure-content",
+        ):
+            if settings.find_property(name):
+                settings.set_property(name, False)
         webview.set_zoom_level(float(self.state["preferences"]["zoom"]))
         webview.connect("load-changed", self.on_load_changed)
         webview.connect("load-failed", self.on_load_failed)
@@ -325,7 +645,7 @@ class DeltaWindow(Gtk.Window):
         else:
             webview.load_html(
                 start_page(self.state["bookmarks"], self.state["preferences"]["searchEngine"]),
-                "file:///",
+                "https://delta.local/",
             )
         if save:
             self.save_tabs()
@@ -364,21 +684,30 @@ class DeltaWindow(Gtk.Window):
             return
         parsed = urlparse(text)
         if parsed.scheme == "file":
-            webview.load_uri(text)
+            path = Path(unquote(parsed.path)).resolve()
+            if not valid_saved_url(path.as_uri(), allow_local=True):
+                self.status.set_text("Можно открывать HTML-файлы размером до 10 МиБ.")
+                return
+            self.allowed_local_files[webview] = path.as_uri()
+            webview.get_settings().set_property("enable-javascript", False)
+            webview.load_uri(path.as_uri())
             return
         if parsed.scheme in ("http", "https") and parsed.netloc:
+            webview.get_settings().set_property("enable-javascript", True)
             webview.load_uri(text)
             return
         if "://" in text:
             self.status.set_text("Поддерживаются только HTTP, HTTPS и локальные файлы.")
             return
         if not any(char.isspace() for char in text) and "." in text:
+            webview.get_settings().set_property("enable-javascript", True)
             webview.load_uri("https://" + text)
             return
         engine = self.state["preferences"]["searchEngine"]
         base = {"DuckDuckGo": "https://duckduckgo.com/?q=", "Bing": "https://www.bing.com/search?q="}.get(
             engine, "https://www.google.com/search?q="
         )
+        webview.get_settings().set_property("enable-javascript", True)
         webview.load_uri(base + quote(text))
 
     def on_load_changed(self, webview, event):
@@ -395,12 +724,12 @@ class DeltaWindow(Gtk.Window):
             if webview == self.current_view():
                 self.status.set_text("Готово")
             uri, title = webview.get_uri(), webview.get_title() or webview.get_uri() or "Страница"
-            if uri and uri.startswith(("http://", "https://")):
+            if uri and valid_saved_url(uri) and urlparse(uri).scheme in ("http", "https"):
                 self.state["history"].insert(0, {
-                    "title": title, "url": uri,
+                    "title": title[:256], "url": uri,
                     "date": datetime.now(timezone.utc).isoformat(),
                 })
-                self.state["history"] = self.state["history"][:5000]
+                self.state["history"] = self.state["history"][:1000]
                 save_state(self.state)
             self.save_tabs()
 
@@ -418,7 +747,9 @@ class DeltaWindow(Gtk.Window):
         if disconnected:
             game = Path(__file__).resolve().parents[1] / "Shared" / "dino.html"
             if game.is_file():
-                webview.load_uri(game.as_uri())
+                self.allowed_local_files[webview] = game.resolve().as_uri()
+                webview.get_settings().set_property("enable-javascript", True)
+                webview.load_uri(game.resolve().as_uri())
                 return True
         if webview == self.current_view():
             self.status.set_text("Не удалось загрузить страницу")
@@ -457,7 +788,80 @@ class DeltaWindow(Gtk.Window):
         if decision_type == WebKit2.PolicyDecisionType.NEW_WINDOW_ACTION:
             decision.use()
             return True
+        if decision_type == WebKit2.PolicyDecisionType.NAVIGATION_ACTION:
+            action = decision.get_navigation_action()
+            request = action.get_request()
+            uri = request.get_uri()
+            self.pending_safe_navigations.pop(webview, None)
+            parsed = urlparse(uri)
+            if parsed.scheme == "delta-safe":
+                decision.ignore()
+                if parsed.netloc == "proceed":
+                    target = self.safe_browsing_warnings.pop(webview, None)
+                    if target:
+                        self.safe_browsing_overrides.add(target)
+                        GLib.idle_add(webview.load_uri, target)
+                elif parsed.netloc == "back":
+                    self.safe_browsing_warnings.pop(webview, None)
+                    if webview.can_go_back():
+                        GLib.idle_add(webview.go_back)
+                    else:
+                        GLib.idle_add(webview.load_uri, "about:blank")
+                return True
+            if parsed.scheme == "file":
+                allowed = self.allowed_local_files.pop(webview, None)
+                local_path = Path(unquote(parsed.path)).resolve()
+                if allowed == local_path.as_uri() and valid_saved_url(uri, allow_local=True):
+                    game = Path(__file__).resolve().parents[1] / "Shared" / "dino.html"
+                    webview.get_settings().set_property("enable-javascript", local_path == game.resolve())
+                    decision.use()
+                else:
+                    decision.ignore()
+                return True
+            if parsed.scheme not in ("http", "https", "about"):
+                decision.ignore()
+                return True
+            if parsed.scheme in ("http", "https") and self.state["preferences"]["safeBrowsingEnabled"]:
+                if uri in self.safe_browsing_overrides:
+                    self.safe_browsing_overrides.discard(uri)
+                    return False
+                api_key = safe_browsing_api_key(self.state["preferences"]["safeBrowsingApiKey"])
+                if api_key:
+                    decision.ignore()
+                    self.pending_safe_navigations[webview] = uri
+                    threading.Thread(
+                        target=self._check_navigation_safety,
+                        args=(webview, uri, api_key),
+                        daemon=True,
+                    ).start()
+                    return True
         return False
+
+    def _check_navigation_safety(self, webview, uri, api_key):
+        threat = check_safe_browsing(uri, api_key)
+        GLib.idle_add(self._finish_safety_check, webview, uri, threat)
+
+    def _finish_safety_check(self, webview, uri, threat):
+        if webview not in self.webviews or self.pending_safe_navigations.pop(webview, None) != uri:
+            return GLib.SOURCE_REMOVE
+        if threat:
+            self.safe_browsing_warnings[webview] = uri
+            safe_target = html.escape(uri)
+            safe_threat = html.escape(threat)
+            warning = f"""<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+            <style>body{{margin:0;background:#171214;color:#f8eeee;font:16px system-ui;display:grid;place-items:center;min-height:100vh}}
+            main{{max-width:620px;padding:36px;border:1px solid #63333a;border-radius:20px;background:#24191c}}
+            h1{{color:#ff737f}}p{{line-height:1.55;color:#e4d7da}}code{{overflow-wrap:anywhere;color:#ffc1c7}}
+            a{{display:inline-block;margin:12px 10px 0 0;padding:12px 18px;border-radius:10px;background:#d83b4c;color:white;text-decoration:none}}
+            a.secondary{{background:#49373b}}</style><main><h1>Опасный сайт заблокирован</h1>
+            <p>Delta Safe Browsing обнаружил угрозу: <b>{safe_threat}</b>.</p><p><code>{safe_target}</code></p>
+            <a href="delta-safe://back">Вернуться в безопасное место</a>
+            <a class="secondary" href="delta-safe://proceed">Продолжить (небезопасно)</a></main>"""
+            webview.load_html(warning, "about:blank")
+        else:
+            self.safe_browsing_overrides.add(uri)
+            webview.load_uri(uri)
+        return GLib.SOURCE_REMOVE
 
     def on_download_started(self, context, download):
         directory = Path(self.state["preferences"]["downloadFolder"]).expanduser()
@@ -495,11 +899,11 @@ class DeltaWindow(Gtk.Window):
     def add_bookmark(self, *_):
         webview = self.current_view()
         url = webview.get_uri() or ""
-        if not url.startswith(("http://", "https://")):
+        if not valid_saved_url(url) or urlparse(url).scheme not in ("http", "https"):
             return
         if any(item["url"] == url for item in self.state["bookmarks"]):
             return
-        self.state["bookmarks"].insert(0, {"title": webview.get_title() or url, "url": url})
+        self.state["bookmarks"].insert(0, {"title": (webview.get_title() or url)[:256], "url": url})
         save_state(self.state)
         self.status.set_text("Добавлено в закладки")
 
@@ -596,6 +1000,18 @@ class DeltaWindow(Gtk.Window):
         clear_history = Gtk.Button(label="Очистить историю посещений")
         clear_history.connect("clicked", lambda *_: self.clear_history())
         privacy.pack_start(clear_history, False, False, 0)
+        safe_browsing = Gtk.CheckButton(label="Включить Delta Safe Browsing")
+        safe_browsing.set_active(prefs["safeBrowsingEnabled"])
+        privacy.pack_start(safe_browsing, False, False, 0)
+        safe_key = Gtk.Entry()
+        safe_key.set_visibility(False)
+        safe_key.set_text(prefs["safeBrowsingApiKey"])
+        safe_key.set_placeholder_text("Google Safe Browsing API key")
+        privacy.pack_start(safe_key, False, False, 0)
+        privacy.pack_start(
+            Gtk.Label(label="Ключ можно задать переменной DELTA_SAFE_BROWSING_API_KEY. URL отправляются Google."),
+            False, False, 0
+        )
         notebook.append_page(privacy, Gtk.Label(label="Приватность"))
 
         downloads = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, margin=16)
@@ -623,6 +1039,8 @@ class DeltaWindow(Gtk.Window):
                 "theme": theme.get_active_text() or "System",
                 "zoom": zoom.get_value(),
                 "downloadFolder": folder.get_text().strip() or str(Path.home() / "Downloads"),
+                "safeBrowsingEnabled": safe_browsing.get_active(),
+                "safeBrowsingApiKey": safe_key.get_text().strip()[:512],
             })
             Path(prefs["downloadFolder"]).expanduser().mkdir(parents=True, exist_ok=True)
             for view in self.webviews:
@@ -753,8 +1171,8 @@ class DeltaWindow(Gtk.Window):
 
 def main():
     global _SMOKE_FAILURE
-    DATA_HOME.mkdir(parents=True, exist_ok=True)
-    CACHE_HOME.mkdir(parents=True, exist_ok=True)
+    ensure_private_directory(DATA_HOME)
+    ensure_private_directory(CACHE_HOME)
     smoke_test = "--smoke-test" in sys.argv[1:]
     if smoke_test:
         state = load_state()

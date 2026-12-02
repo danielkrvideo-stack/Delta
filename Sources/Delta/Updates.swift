@@ -81,6 +81,10 @@ final class UpdateManager: ObservableObject {
             guard let http = response as? HTTPURLResponse else {
                 throw UpdateError.invalidResponse
             }
+            guard let responseURL = http.url, isTrustedGitHubURL(responseURL) else {
+                throw UpdateError.downloadFailed
+            }
+            guard data.count <= 2 * 1024 * 1024 else { throw UpdateError.invalidResponse }
             if http.statusCode == 404 {
                 state = .current
                 updateStatus = "Пока нет опубликованных релизов."
@@ -130,37 +134,39 @@ final class UpdateManager: ObservableObject {
         updateStatus = "Скачивание обновления \(version)…"
 
         do {
-            let (checksumData, checksumResponse) = try await session.data(from: checksumURL)
-            try validate(checksumResponse)
-            guard let expectedHash = String(data: checksumData, encoding: .utf8)?
-                .split(whereSeparator: \.isWhitespace).first?
+            let (checksumFile, _) = try await downloadLimited(
+                from: checksumURL,
+                maximumSize: 4096,
+                sizeError: .invalidChecksum
+            )
+            defer { try? FileManager.default.removeItem(at: checksumFile) }
+            guard let checksumText = String(data: try Data(contentsOf: checksumFile), encoding: .utf8) else {
+                throw UpdateError.invalidChecksum
+            }
+            let checksumFields = checksumText.split(whereSeparator: \.isWhitespace)
+            guard let expectedHash = checksumFields.first?
                 .lowercased(),
                   expectedHash.count == 64,
-                  expectedHash.allSatisfy(\.isHexDigit) else {
+                  expectedHash.allSatisfy(\.isHexDigit),
+                  checksumFields.count < 2 || checksumFields[1] == Substring(archiveName) else {
                 throw UpdateError.invalidChecksum
             }
 
-            let (temporaryURL, archiveResponse) = try await session.download(from: archiveURL)
-            try validate(archiveResponse)
-            let fileSize = try temporaryURL.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-            guard fileSize > 0, fileSize <= 100 * 1024 * 1024 else {
-                try? FileManager.default.removeItem(at: temporaryURL)
-                throw UpdateError.invalidArchiveSize
-            }
-            let archiveURLOnDisk = FileManager.default.temporaryDirectory
-                .appendingPathComponent("Delta-update-\(UUID().uuidString).zip")
-            try FileManager.default.moveItem(at: temporaryURL, to: archiveURLOnDisk)
+            let (archiveURLOnDisk, _) = try await downloadLimited(
+                from: archiveURL,
+                maximumSize: 100 * 1024 * 1024,
+                sizeError: .invalidArchiveSize
+            )
+            defer { try? FileManager.default.removeItem(at: archiveURLOnDisk) }
             let archiveData = try Data(contentsOf: archiveURLOnDisk, options: .mappedIfSafe)
             let actualHash = SHA256.hash(data: archiveData).map { String(format: "%02x", $0) }.joined()
             guard actualHash == expectedHash else {
-                try? FileManager.default.removeItem(at: archiveURLOnDisk)
                 throw UpdateError.checksumMismatch
             }
 
             let installerURL = Bundle.main.bundleURL
                 .appendingPathComponent("Contents/MacOS/DeltaUpdateInstaller")
             guard FileManager.default.isExecutableFile(atPath: installerURL.path) else {
-                try? FileManager.default.removeItem(at: archiveURLOnDisk)
                 throw UpdateError.installerMissing
             }
 
@@ -184,20 +190,103 @@ final class UpdateManager: ObservableObject {
         }
     }
 
-    private func validate(_ response: URLResponse) throws {
-        guard let url = response.url, isTrustedGitHubURL(url),
-              let http = response as? HTTPURLResponse,
-              (200..<300).contains(http.statusCode) else {
-            throw UpdateError.downloadFailed
+    private func isTrustedGitHubURL(_ url: URL) -> Bool {
+        isTrustedGitHubURLValue(url)
+    }
+
+    private func downloadLimited(from url: URL, maximumSize: Int64,
+                                 sizeError: UpdateError) async throws -> (URL, URLResponse) {
+        let downloader = LimitedDownloadDelegate(maximumSize: maximumSize, sizeError: sizeError) { response in
+            guard let responseURL = response.url, isTrustedGitHubURLValue(responseURL),
+                  let http = response as? HTTPURLResponse,
+                  (200..<300).contains(http.statusCode) else {
+                throw UpdateError.downloadFailed
+            }
+        }
+        return try await downloader.download(from: url)
+    }
+}
+
+private func isTrustedGitHubURLValue(_ url: URL) -> Bool {
+    guard url.scheme?.lowercased() == "https",
+          url.user == nil, url.password == nil,
+          url.port == nil || url.port == 443,
+          let host = url.host?.lowercased() else { return false }
+    return host == "api.github.com" ||
+        host == "github.com" ||
+        host == "objects.githubusercontent.com" ||
+        host == "release-assets.githubusercontent.com"
+}
+
+private final class LimitedDownloadDelegate: NSObject, URLSessionDownloadDelegate {
+    private let maximumSize: Int64
+    private let sizeError: UpdateError
+    private let validateResponse: (URLResponse) throws -> Void
+    private var continuation: CheckedContinuation<(URL, URLResponse), Error>?
+    private var session: URLSession?
+    private var downloadedFile: URL?
+    private var downloadResponse: URLResponse?
+    private var failure: Error?
+
+    init(maximumSize: Int64, sizeError: UpdateError,
+         validateResponse: @escaping (URLResponse) throws -> Void) {
+        self.maximumSize = maximumSize
+        self.sizeError = sizeError
+        self.validateResponse = validateResponse
+    }
+
+    func download(from url: URL) async throws -> (URL, URLResponse) {
+        try await withCheckedThrowingContinuation { continuation in
+            self.continuation = continuation
+            let session = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: nil)
+            self.session = session
+            session.downloadTask(with: url).resume()
         }
     }
 
-    private func isTrustedGitHubURL(_ url: URL) -> Bool {
-        guard url.scheme?.lowercased() == "https",
-              let host = url.host?.lowercased() else { return false }
-        return host == "github.com" ||
-            host == "objects.githubusercontent.com" ||
-            host == "release-assets.githubusercontent.com"
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
+                    totalBytesExpectedToWrite: Int64) {
+        if totalBytesWritten > maximumSize || totalBytesExpectedToWrite > maximumSize {
+            failure = sizeError
+            downloadTask.cancel()
+        }
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didFinishDownloadingTo location: URL) {
+        guard failure == nil, let response = downloadTask.response else { return }
+        do {
+            try validateResponse(response)
+            let size = try location.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+            guard size > 0, Int64(size) <= maximumSize else {
+                throw sizeError
+            }
+            let destination = FileManager.default.temporaryDirectory
+                .appendingPathComponent("Delta-download-\(UUID().uuidString)")
+            try FileManager.default.moveItem(at: location, to: destination)
+            downloadedFile = destination
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destination.path)
+            downloadResponse = response
+        } catch {
+            failure = error
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        defer { session.finishTasksAndInvalidate() }
+        if let failure {
+            if let downloadedFile { try? FileManager.default.removeItem(at: downloadedFile) }
+            continuation?.resume(throwing: failure)
+        } else if let error {
+            continuation?.resume(throwing: error)
+        } else if let downloadedFile, let downloadResponse {
+            continuation?.resume(returning: (downloadedFile, downloadResponse))
+        } else {
+            continuation?.resume(throwing: UpdateError.downloadFailed)
+        }
+        continuation = nil
+        self.session = nil
     }
 }
 

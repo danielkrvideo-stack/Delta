@@ -7,6 +7,7 @@ BuildArch:      x86_64
 Source0:        delta-browser-%{version}.tar.gz
 Requires:       python3 >= 3.10
 Requires:       python3-gobject
+Requires:       python3-cryptography
 Requires:       gtk3
 Requires:       webkit2gtk4.1
 
