@@ -169,6 +169,7 @@ func validateArchive(at url: URL) throws {
 
 func run(_ arguments: InstallerArguments) throws {
     let fileManager = FileManager.default
+    defer { try? fileManager.removeItem(at: arguments.archive) }
     guard fileManager.fileExists(atPath: arguments.archive.path) else {
         throw InstallerError.archiveMissing
     }
@@ -240,7 +241,6 @@ func run(_ arguments: InstallerArguments) throws {
         throw InstallerError.replacementFailed(error.localizedDescription)
     }
 
-    try? fileManager.removeItem(at: arguments.archive)
     let launcher = Process()
     launcher.executableURL = URL(fileURLWithPath: "/usr/bin/open")
     launcher.arguments = ["-n", arguments.target.path]

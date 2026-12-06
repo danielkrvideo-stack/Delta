@@ -157,7 +157,12 @@ final class UpdateManager: ObservableObject {
                 maximumSize: 100 * 1024 * 1024,
                 sizeError: .invalidArchiveSize
             )
-            defer { try? FileManager.default.removeItem(at: archiveURLOnDisk) }
+            var installerOwnsArchive = false
+            defer {
+                if !installerOwnsArchive {
+                    try? FileManager.default.removeItem(at: archiveURLOnDisk)
+                }
+            }
             let archiveData = try Data(contentsOf: archiveURLOnDisk, options: .mappedIfSafe)
             let actualHash = SHA256.hash(data: archiveData).map { String(format: "%02x", $0) }.joined()
             guard actualHash == expectedHash else {
@@ -178,6 +183,7 @@ final class UpdateManager: ObservableObject {
                 "--pid", String(ProcessInfo.processInfo.processIdentifier)
             ]
             try process.run()
+            installerOwnsArchive = true
             state = .installing
             updateStatus = "Delta завершится и откроется после установки обновления."
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
