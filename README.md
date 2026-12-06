@@ -14,6 +14,7 @@ The build script creates an Intel-only `Delta.app` in the project directory.
 The bundle includes a generated Delta app icon.
 Delta can open local `.html`, `.htm`, and `.xhtml` files from File → Open HTML File (⌘O), by entering a local file URL, or by opening an HTML document from Finder. Local HTML runs without JavaScript and is limited to the selected file; scripts and sibling local files are not exposed to it.
 Bookmarks, history, download metadata, and session tabs are stored encrypted with AES-256-GCM in `~/Library/Application Support/Delta/browser-state.json`; browser preferences are encrypted in `preferences.enc`. The 256-bit key is held in the macOS Keychain. The directory remains private (`0700`) and files use `0600`. Existing browser state and UserDefaults preferences are migrated and removed after encrypted storage succeeds.
+Web downloads use WebKit's download delegate, save to the configured downloads folder, and appear in the Downloads panel with progress; download links are handled as downloads rather than opening a blank browser tab.
 
 ## Windows 10/11 x64
 

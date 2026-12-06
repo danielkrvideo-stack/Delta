@@ -779,11 +779,26 @@ final class BrowserWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate,
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
                  decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
-        if navigationResponse.canShowMIMEType {
+        if Self.isAttachmentResponse(navigationResponse.response) {
+            decisionHandler(.download)
+        } else if navigationResponse.canShowMIMEType {
             decisionHandler(.allow)
         } else {
             decisionHandler(.download)
         }
+    }
+
+    private static func isAttachmentResponse(_ response: URLResponse) -> Bool {
+        guard let httpResponse = response as? HTTPURLResponse,
+              let disposition = httpResponse.value(forHTTPHeaderField: "Content-Disposition") else {
+            return false
+        }
+        let dispositionType = disposition
+            .split(separator: ";", maxSplits: 1)
+            .first?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return dispositionType == "attachment"
     }
 
     func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
@@ -797,7 +812,9 @@ final class BrowserWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate,
 
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-        guard navigationAction.targetFrame == nil, let store else { return nil }
+        guard !navigationAction.shouldPerformDownload,
+              navigationAction.targetFrame == nil,
+              let store else { return nil }
         store.newTab()
         guard let newTab = store.selectedTab else { return nil }
         newTab.webView.configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
@@ -817,6 +834,10 @@ final class BrowserWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate,
         let generation = safeBrowsingGeneration
         guard let url = navigationAction.request.url else {
             decisionHandler(.cancel, preferences)
+            return
+        }
+        if navigationAction.shouldPerformDownload {
+            decisionHandler(.download, preferences)
             return
         }
         if url.scheme == "delta-safe" {
@@ -904,14 +925,17 @@ final class BrowserWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate,
 
     func download(_ download: WKDownload, decideDestinationUsing response: URLResponse,
                   suggestedFilename: String, completionHandler: @escaping (URL?) -> Void) {
+        let lastPathComponent = URL(fileURLWithPath: suggestedFilename).lastPathComponent
+        let filename = lastPathComponent.isEmpty || lastPathComponent == "." || lastPathComponent == ".."
+            ? "download" : lastPathComponent
         let folder = BrowserPreferences.shared.downloadFolder
         let directory = URL(fileURLWithPath: folder, isDirectory: true)
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         } catch {
             store?.updateDownload(DownloadItem(
-                name: suggestedFilename,
-                path: directory.appendingPathComponent(suggestedFilename).path,
+                name: filename,
+                path: directory.appendingPathComponent(filename).path,
                 progress: 0,
                 isComplete: false,
                 error: error.localizedDescription
@@ -919,8 +943,8 @@ final class BrowserWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate,
             completionHandler(nil)
             return
         }
-        let destination = uniqueURL(directory: directory, filename: suggestedFilename)
-        let item = DownloadItem(name: suggestedFilename, path: destination.path, progress: 0, isComplete: false)
+        let destination = uniqueURL(directory: directory, filename: filename)
+        let item = DownloadItem(name: filename, path: destination.path, progress: 0, isComplete: false)
         activeDownloads[ObjectIdentifier(download)] = item
         store?.updateDownload(item)
         completionHandler(destination)
