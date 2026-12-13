@@ -33,7 +33,7 @@ if [[ -z "$MOUNT" ]]; then
 fi
 VOLUME_NAME="$(basename "$MOUNT")"
 
-osascript - "$MOUNT" "$VOLUME_NAME" <<'APPLESCRIPT'
+if ! osascript - "$MOUNT" "$VOLUME_NAME" <<'APPLESCRIPT'
 on run arguments
     set mountPath to item 1 of arguments
     set volumeName to item 2 of arguments
@@ -58,6 +58,9 @@ on run arguments
     end tell
 end run
 APPLESCRIPT
+then
+  echo "DMG: Finder layout customization is unavailable; creating the standard drag-to-Applications image." >&2
+fi
 
 hdiutil detach "$MOUNT" >/dev/null
 MOUNT=""
