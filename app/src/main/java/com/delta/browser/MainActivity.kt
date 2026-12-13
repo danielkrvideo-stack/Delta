@@ -24,6 +24,9 @@ import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.webkit.SafeBrowsingResponse
+import java.net.HttpURLConnection
+import java.net.URL
+import org.json.JSONObject
 import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -220,9 +223,17 @@ private fun DeltaBrowserApp(
     var addItemTarget by remember { mutableStateOf<AddItemTarget?>(null) }
     var pageProgress by remember { mutableStateOf(0) }
     var pageLoading by remember { mutableStateOf(false) }
+    var updateAvailableVersion by remember { mutableStateOf<String?>(null) }
+    var updateApkUrl by remember { mutableStateOf<String?>(null) }
     val focusRequester = remember { FocusRequester() }
     val scope = rememberCoroutineScope()
     val lifecycleOwner = LocalLifecycleOwner.current
+
+    LaunchedEffect(Unit) {
+        val latest = withContext(Dispatchers.IO) { checkAndroidUpdate(context) }
+        updateAvailableVersion = latest?.first
+        updateApkUrl = latest?.second
+    }
 
     fun loadHtmlUri(uri: Uri) {
         runCatching {
@@ -305,7 +316,7 @@ private fun DeltaBrowserApp(
         val tab = tabs.firstOrNull { it.id == tabId } ?: return
         val destination = when {
             raw == HOME_URL || raw == OFFLINE_URL -> raw
-            else -> BrowserUrlResolver.resolve(raw, preferences.searchEngine)
+            else -> BrowserUrlResolver.resolve(raw, preferences.searchEngine, preferences.googleAIMode)
         }
         if (destination.isBlank()) return
         documentHtml.remove(tabId)
@@ -584,6 +595,27 @@ private fun DeltaBrowserApp(
                     }
                     IconButton(onClick = { newTab() }) {
                         Icon(Icons.Default.Add, "Новая вкладка")
+                    }
+                    if (updateAvailableVersion != null && updateApkUrl != null) {
+                        TextButton(onClick = {
+                            val url = updateApkUrl ?: return@TextButton
+                            if (url.lowercase(Locale.ROOT).endsWith(".apk")) {
+                                val request = DownloadManager.Request(Uri.parse(url))
+                                    .setTitle("Delta $updateAvailableVersion")
+                                    .setDescription("Обновление Delta")
+                                    .setMimeType("application/vnd.android.package-archive")
+                                    .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                                    .setDestinationInExternalFilesDir(context, Environment.DIRECTORY_DOWNLOADS,
+                                        "Delta-$updateAvailableVersion.apk")
+                                val manager = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+                                manager.enqueue(request)
+                                Toast.makeText(context, "Обновление $updateAvailableVersion скачивается", Toast.LENGTH_LONG).show()
+                            } else {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                            }
+                        }) {
+                            Text("Обновить")
+                        }
                     }
                 }
 
@@ -900,6 +932,62 @@ private fun displayName(context: Context, uri: Uri): String {
             if (it.moveToFirst()) it.getString(0) else null
         }
     }.getOrNull() ?: uri.lastPathSegment ?: "HTML-файл"
+}
+
+private fun checkAndroidUpdate(context: Context): Pair<String, String>? {
+    return try {
+        val connection = (URL("https://api.github.com/repos/danielkrvideo-stack/Delta/releases/latest")
+            .openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            setRequestProperty("Accept", "application/vnd.github+json")
+            setRequestProperty("User-Agent", "Delta-Android")
+            connectTimeout = 5000
+            readTimeout = 5000
+        }
+        if (connection.responseCode !in 200..299) {
+            connection.disconnect()
+            return null
+        }
+        val release = JSONObject(connection.inputStream.bufferedReader().use { it.readText() })
+        connection.disconnect()
+        val latestVersion = release.optString("tag_name").removePrefix("v")
+        val currentVersion = context.packageManager
+            .getPackageInfo(context.packageName, 0)
+            .versionName
+            .orEmpty()
+        if (!isNewerVersion(latestVersion, currentVersion)) return null
+
+        val assets = release.optJSONArray("assets") ?: return null
+        for (index in 0 until assets.length()) {
+            val asset = assets.getJSONObject(index)
+            val name = asset.optString("name")
+            if (name.endsWith(".apk") && name.contains("android", ignoreCase = true) &&
+                !name.contains("unsigned", ignoreCase = true)
+            ) {
+                val url = asset.optString("browser_download_url")
+                if (url.isNotBlank()) return Pair(latestVersion, url)
+            }
+        }
+        val releaseUrl = release.optString("html_url")
+        if (releaseUrl.isNotBlank()) Pair(latestVersion, releaseUrl) else null
+    } catch (_: Exception) {
+        null
+    }
+}
+
+private fun isNewerVersion(latest: String, current: String): Boolean {
+    fun parts(value: String) = value.split(".")
+        .take(3)
+        .mapNotNull { it.toIntOrNull() }
+        .let { it + List(3 - it.size) { 0 } }
+    val latestParts = parts(latest)
+    val currentParts = parts(current)
+    for (index in 0 until 3) {
+        if (latestParts[index] != currentParts[index]) {
+            return latestParts[index] > currentParts[index]
+        }
+    }
+    return false
 }
 
 private fun createBrowserWebView(
@@ -1316,6 +1404,19 @@ private fun SettingsDialog(
                     }
                     ChoiceRow("DuckDuckGo", preferences.searchEngine == "DuckDuckGo") {
                         onPreferencesChange(preferences.copy(searchEngine = "DuckDuckGo"))
+                    }
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("Режим ИИ Google")
+                        Switch(
+                            checked = preferences.googleAIMode,
+                            onCheckedChange = {
+                                onPreferencesChange(preferences.copy(googleAIMode = it))
+                            }
+                        )
                     }
                 }
                 item {

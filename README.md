@@ -66,6 +66,8 @@ The installable debug APK is `app/build/outputs/apk/debug/app-debug.apk`. The re
 
 Android stores encrypted browser preferences, bookmarks, quick links, history, open tabs, and download identifiers in the app's private data directory. Bookmarks and start-page quick links are separate lists. WebView cookies and login sessions stay in its Android app profile. Downloaded files are stored in Delta's app-specific Downloads folder and can be opened from the browser's Downloads list. The HTML file picker asks for access only when a file is selected. No Delta account or cloud sync is used.
 
+Google search supports an optional AI Mode toggle in Settings. When enabled, Google searches use Google's `udm=50` AI Mode route. Android checks the latest GitHub release and shows an **Обновить** button in the browser toolbar when a newer Delta version is available.
+
 ## Safe Browsing
 
 Delta Safe Browsing is enabled by default. Android uses Android System WebView's built-in Safe Browsing service. macOS, Windows, and Linux can query Google Safe Browsing Lookup API v4; configure `DELTA_SAFE_BROWSING_API_KEY` in the environment, or enter a key in browser settings. Without a key, or if the check times out or cannot reach Google, navigation is allowed. A detected threat is blocked by a warning page with an explicit unsafe override. Google receives URLs checked by the API, and Android WebView may transmit URLs to its Safe Browsing provider. You can turn the feature off in settings.

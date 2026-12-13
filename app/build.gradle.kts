@@ -23,8 +23,8 @@ android {
         applicationId = "com.delta.browser"
         minSdk = 23
         targetSdk = 35
-        versionCode = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 18
-        versionName = System.getenv("DELTA_VERSION") ?: "0.1.13"
+        versionCode = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 19
+        versionName = System.getenv("DELTA_VERSION") ?: "0.1.14"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

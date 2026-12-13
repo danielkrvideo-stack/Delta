@@ -22,6 +22,7 @@ internal sealed class BrowserPreferences
     public double Zoom { get; set; } = 1.0;
     public bool SafeBrowsingEnabled { get; set; } = true;
     public string SafeBrowsingApiKey { get; set; } = "";
+    public bool GoogleAIMode { get; set; } = false;
     public string DownloadFolder { get; set; } =
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
 }

@@ -28,6 +28,7 @@ struct SettingsView: View {
                             Text("DuckDuckGo").tag("DuckDuckGo")
                             Text("Bing").tag("Bing")
                         }
+                        Toggle("Режим ИИ Google", isOn: $preferences.googleAIMode)
                         Picker("Новая вкладка", selection: $preferences.newTabMode) {
                             Text("Стартовая страница").tag("home")
                             Text("Пустая страница (about)").tag("about")

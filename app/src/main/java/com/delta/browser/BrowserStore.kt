@@ -23,7 +23,8 @@ internal data class BrowserPreferences(
     val newTabMode: String = "home",
     val startupMode: String = "restore",
     val theme: String = "System",
-    val safeBrowsingEnabled: Boolean = true
+    val safeBrowsingEnabled: Boolean = true,
+    val googleAIMode: Boolean = false
 )
 
 internal data class BrowserTab(val id: Long, val url: String, val title: String)
@@ -46,7 +47,7 @@ internal class BrowserStore(context: Context) {
     private val securePrefix = "secure."
     private val encryptionAlias = "com.delta.browser.local-state.aes-gcm"
     private val legacyKeys = listOf(
-        "homepage", "searchEngine", "newTabMode", "startupMode", "theme", "safeBrowsingEnabled",
+        "homepage", "searchEngine", "newTabMode", "startupMode", "theme", "safeBrowsingEnabled", "googleAIMode",
         "bookmarks", "shortcuts", "history", "open-tabs", "download-ids"
     )
     private var encryptionUnavailable = false
@@ -62,6 +63,7 @@ internal class BrowserStore(context: Context) {
         val startupMode = readString("startupMode", "restore")
         val theme = readString("theme", "System")
         val safeBrowsingEnabled = readString("safeBrowsingEnabled", "true").toBooleanStrictOrNull() ?: true
+        val googleAIMode = readString("googleAIMode", "false").toBooleanStrictOrNull() ?: false
         return BrowserPreferences(
             homepage = homepage.takeIf { isWebUrl(it) || it.equals("about:blank", true) }
                 ?: "https://www.google.com",
@@ -69,7 +71,8 @@ internal class BrowserStore(context: Context) {
             newTabMode = newTabMode.takeIf { it in setOf("home", "about") } ?: "home",
             startupMode = startupMode.takeIf { it in setOf("restore", "homepage", "about") } ?: "restore",
             theme = theme.takeIf { it in setOf("System", "Light", "Dark") } ?: "System",
-            safeBrowsingEnabled = safeBrowsingEnabled
+            safeBrowsingEnabled = safeBrowsingEnabled,
+            googleAIMode = googleAIMode
         )
     }
 
@@ -80,6 +83,7 @@ internal class BrowserStore(context: Context) {
         writeString("startupMode", value.startupMode)
         writeString("theme", value.theme)
         writeString("safeBrowsingEnabled", value.safeBrowsingEnabled.toString())
+        writeString("googleAIMode", value.googleAIMode.toString())
     }
 
     fun loadBookmarks(): List<BrowserItem> = if (containsValue("bookmarks")) {

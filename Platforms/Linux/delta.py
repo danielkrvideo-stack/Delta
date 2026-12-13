@@ -246,6 +246,8 @@ def load_state():
         "safeBrowsingApiKey": prefs.get("safeBrowsingApiKey", "")
         if isinstance(prefs.get("safeBrowsingApiKey", ""), str)
         and len(prefs.get("safeBrowsingApiKey", "")) <= 512 else "",
+        "googleAIMode": prefs.get("googleAIMode", False)
+        if isinstance(prefs.get("googleAIMode", False), bool) else False,
     }
     bookmarks = state.get("bookmarks")
     state["bookmarks"] = [
@@ -706,9 +708,14 @@ class DeltaWindow(Gtk.Window):
             webview.load_uri("https://" + text)
             return
         engine = self.state["preferences"]["searchEngine"]
-        base = {"DuckDuckGo": "https://duckduckgo.com/?q=", "Bing": "https://www.bing.com/search?q="}.get(
-            engine, "https://www.google.com/search?q="
-        )
+        if engine == "DuckDuckGo":
+            base = "https://duckduckgo.com/?q="
+        elif engine == "Bing":
+            base = "https://www.bing.com/search?q="
+        elif self.state["preferences"]["googleAIMode"]:
+            base = "https://www.google.com/search?udm=50&q="
+        else:
+            base = "https://www.google.com/search?q="
         webview.get_settings().set_property("enable-javascript", True)
         webview.load_uri(base + quote(text))
 
@@ -964,6 +971,8 @@ class DeltaWindow(Gtk.Window):
         for item in ("Google", "DuckDuckGo", "Bing"):
             engine.append_text(item)
         engine.set_active(max(0, ("Google", "DuckDuckGo", "Bing").index(prefs["searchEngine"])))
+        google_ai = Gtk.CheckButton(label="Режим ИИ Google")
+        google_ai.set_active(prefs["googleAIMode"])
         new_tab = Gtk.ComboBoxText()
         new_tab.append("home", "Стартовая страница")
         new_tab.append("about", "Пустая about")
@@ -974,6 +983,7 @@ class DeltaWindow(Gtk.Window):
         startup.set_active_id(prefs["startupMode"])
         self.grid_row(general, 0, "Домашняя страница", homepage)
         self.grid_row(general, 1, "Поисковая система", engine)
+        general.attach(google_ai, 1, 4, 1, 1)
         self.grid_row(general, 2, "Новая вкладка", new_tab)
         self.grid_row(general, 3, "При запуске", startup)
         notebook.append_page(general, Gtk.Label(label="Основные"))
@@ -1036,6 +1046,7 @@ class DeltaWindow(Gtk.Window):
             prefs.update({
                 "homepage": homepage.get_text().strip() or "https://www.google.com",
                 "searchEngine": engine.get_active_text() or "Google",
+                "googleAIMode": google_ai.get_active(),
                 "newTabMode": new_tab.get_active_id() or "home",
                 "startupMode": startup.get_active_id() or "restore",
                 "theme": theme.get_active_text() or "System",

@@ -31,6 +31,14 @@ class BrowserUrlResolverTest {
     }
 
     @Test
+    fun enablesGoogleAIMode() {
+        assertEquals(
+            "https://www.google.com/search?udm=50&q=delta+browser",
+            BrowserUrlResolver.resolve("delta browser", "Google", googleAIMode = true)
+        )
+    }
+
+    @Test
     fun treatsLocalFileUrlsAsSearchText() {
         assertEquals(
             "https://www.google.com/search?q=file%3A%2F%2F%2Fetc%2Fpasswd",

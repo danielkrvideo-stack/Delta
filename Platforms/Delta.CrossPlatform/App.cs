@@ -496,7 +496,9 @@ internal sealed class BrowserWindow : Form
         {
             "DuckDuckGo" => "https://duckduckgo.com/?q=",
             "Bing" => "https://www.bing.com/search?q=",
-            _ => "https://www.google.com/search?q="
+            _ => _data.Preferences.GoogleAIMode
+                ? "https://www.google.com/search?udm=50&q="
+                : "https://www.google.com/search?q="
         };
         view.CoreWebView2?.Navigate(searchBase + Uri.EscapeDataString(text));
     }
@@ -740,6 +742,7 @@ internal sealed class SettingsDialog : Form
     private readonly ComboBox _theme = new();
     private readonly NumericUpDown _zoom = new();
     private readonly TextBox _downloads = new();
+    private readonly CheckBox _googleAIMode = new() { Text = "Режим ИИ Google", AutoSize = true };
     private readonly CheckBox _safeBrowsing = new() { Text = "Включить Delta Safe Browsing", AutoSize = true };
     private readonly TextBox _safeBrowsingApiKey = new() { UseSystemPasswordChar = true };
 
@@ -777,8 +780,10 @@ internal sealed class SettingsDialog : Form
         _newTab.SelectedIndex = _data.Preferences.NewTabMode == "about" ? 1 : 0;
         _startup.Items.AddRange(["Восстановить вкладки", "Стартовая", "Домашняя страница", "Пустая about"]);
         _startup.SelectedIndex = _data.Preferences.StartupMode switch { "home" => 1, "homepage" => 2, "about" => 3, _ => 0 };
+        _googleAIMode.Checked = _data.Preferences.GoogleAIMode;
         AddRow(page, "Домашняя страница", _homepage);
         AddRow(page, "Поисковая система", _search);
+        page.Controls.Add(_googleAIMode);
         AddRow(page, "Новая вкладка", _newTab);
         AddRow(page, "При запуске", _startup);
         return page;
@@ -869,6 +874,7 @@ internal sealed class SettingsDialog : Form
     {
         _data.Preferences.Homepage = string.IsNullOrWhiteSpace(_homepage.Text) ? "https://www.google.com" : _homepage.Text.Trim();
         _data.Preferences.SearchEngine = _search.SelectedItem?.ToString() ?? "Google";
+        _data.Preferences.GoogleAIMode = _googleAIMode.Checked;
         _data.Preferences.NewTabMode = _newTab.SelectedIndex == 1 ? "about" : "home";
         _data.Preferences.StartupMode = _startup.SelectedIndex switch { 1 => "home", 2 => "homepage", 3 => "about", _ => "restore" };
         _data.Preferences.Theme = _theme.SelectedItem?.ToString() ?? "System";

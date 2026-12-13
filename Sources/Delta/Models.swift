@@ -71,7 +71,7 @@ final class BrowserPreferences: ObservableObject {
     private static let legacyKeys = [
         "delta.homepage", "delta.searchEngine", "delta.newTabMode", "delta.startupMode",
         "delta.theme", "delta.zoom", "delta.downloadFolder", "delta.dinoBest",
-        "delta.safeBrowsingEnabled", "delta.safeBrowsingAPIKey"
+        "delta.safeBrowsingEnabled", "delta.safeBrowsingAPIKey", "delta.googleAIMode"
     ]
 
     private struct SavedValues: Codable {
@@ -85,6 +85,38 @@ final class BrowserPreferences: ObservableObject {
         var dinoBest: Int
         var safeBrowsingEnabled: Bool
         var safeBrowsingAPIKey: String
+        var googleAIMode: Bool
+
+        init(homepage: String, searchEngine: String, newTabMode: String, startupMode: String,
+             theme: String, zoom: Double, downloadFolder: String, dinoBest: Int,
+             safeBrowsingEnabled: Bool, safeBrowsingAPIKey: String, googleAIMode: Bool) {
+            self.homepage = homepage
+            self.searchEngine = searchEngine
+            self.newTabMode = newTabMode
+            self.startupMode = startupMode
+            self.theme = theme
+            self.zoom = zoom
+            self.downloadFolder = downloadFolder
+            self.dinoBest = dinoBest
+            self.safeBrowsingEnabled = safeBrowsingEnabled
+            self.safeBrowsingAPIKey = safeBrowsingAPIKey
+            self.googleAIMode = googleAIMode
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            homepage = try container.decode(String.self, forKey: .homepage)
+            searchEngine = try container.decode(String.self, forKey: .searchEngine)
+            newTabMode = try container.decode(String.self, forKey: .newTabMode)
+            startupMode = try container.decode(String.self, forKey: .startupMode)
+            theme = try container.decode(String.self, forKey: .theme)
+            zoom = try container.decode(Double.self, forKey: .zoom)
+            downloadFolder = try container.decode(String.self, forKey: .downloadFolder)
+            dinoBest = try container.decode(Int.self, forKey: .dinoBest)
+            safeBrowsingEnabled = try container.decodeIfPresent(Bool.self, forKey: .safeBrowsingEnabled) ?? true
+            safeBrowsingAPIKey = try container.decodeIfPresent(String.self, forKey: .safeBrowsingAPIKey) ?? ""
+            googleAIMode = try container.decodeIfPresent(Bool.self, forKey: .googleAIMode) ?? false
+        }
     }
 
     static let shared = BrowserPreferences()
@@ -104,6 +136,7 @@ final class BrowserPreferences: ObservableObject {
     @Published var dinoBest: Int { didSet { persist() } }
     @Published var safeBrowsingEnabled: Bool { didSet { persist() } }
     @Published var safeBrowsingAPIKey: String { didSet { persist() } }
+    @Published var googleAIMode: Bool { didSet { persist() } }
 
     private init() {
         let defaults = UserDefaults.standard
@@ -122,7 +155,8 @@ final class BrowserPreferences: ObservableObject {
             downloadFolder: defaults.string(forKey: "delta.downloadFolder") ?? NSHomeDirectory() + "/Downloads",
             dinoBest: max(0, defaults.integer(forKey: "delta.dinoBest")),
             safeBrowsingEnabled: defaults.object(forKey: "delta.safeBrowsingEnabled") as? Bool ?? true,
-            safeBrowsingAPIKey: defaults.string(forKey: "delta.safeBrowsingAPIKey") ?? ""
+            safeBrowsingAPIKey: defaults.string(forKey: "delta.safeBrowsingAPIKey") ?? "",
+            googleAIMode: defaults.object(forKey: "delta.googleAIMode") as? Bool ?? false
         )
 
         if FileManager.default.fileExists(atPath: preferencesURL.path) {
@@ -153,6 +187,7 @@ final class BrowserPreferences: ObservableObject {
         dinoBest = values.dinoBest
         safeBrowsingEnabled = values.safeBrowsingEnabled
         safeBrowsingAPIKey = values.safeBrowsingAPIKey
+        googleAIMode = values.googleAIMode
         ready = true
         if migrationNeeded && canPersist { persist() }
     }
@@ -169,7 +204,8 @@ final class BrowserPreferences: ObservableObject {
             downloadFolder: downloadFolder,
             dinoBest: dinoBest,
             safeBrowsingEnabled: safeBrowsingEnabled,
-            safeBrowsingAPIKey: safeBrowsingAPIKey
+            safeBrowsingAPIKey: safeBrowsingAPIKey,
+            googleAIMode: googleAIMode
         )
         do {
             let directory = preferencesURL.deletingLastPathComponent()
@@ -427,7 +463,9 @@ final class BrowserStore: ObservableObject {
             switch engine {
             case "DuckDuckGo": base = "https://duckduckgo.com/?q="
             case "Bing": base = "https://www.bing.com/search?q="
-            default: base = "https://www.google.com/search?q="
+            default: base = preferences.googleAIMode
+                ? "https://www.google.com/search?udm=50&q="
+                : "https://www.google.com/search?q="
             }
             destination = URL(string: base + query)
         }
