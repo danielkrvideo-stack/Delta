@@ -713,7 +713,7 @@ class DeltaWindow(Gtk.Window):
         elif engine == "Bing":
             base = "https://www.bing.com/search?q="
         elif self.state["preferences"]["googleAIMode"]:
-            base = "https://www.google.com/search?udm=50&q="
+            base = "https://gemini.google.com/app?q="
         else:
             base = "https://www.google.com/search?q="
         webview.get_settings().set_property("enable-javascript", True)

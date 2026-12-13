@@ -18,7 +18,7 @@ internal object BrowserUrlResolver {
             "Bing" -> "https://www.bing.com/search?q="
             "DuckDuckGo" -> "https://duckduckgo.com/?q="
             else -> if (googleAIMode) {
-                "https://www.google.com/search?udm=50&q="
+                "https://gemini.google.com/app?q="
             } else {
                 "https://www.google.com/search?q="
             }

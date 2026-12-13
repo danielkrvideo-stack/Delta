@@ -66,7 +66,7 @@ The installable debug APK is `app/build/outputs/apk/debug/app-debug.apk`. The re
 
 Android stores encrypted browser preferences, bookmarks, quick links, history, open tabs, and download identifiers in the app's private data directory. Bookmarks and start-page quick links are separate lists. WebView cookies and login sessions stay in its Android app profile. Downloaded files are stored in Delta's app-specific Downloads folder and can be opened from the browser's Downloads list. The HTML file picker asks for access only when a file is selected. No Delta account or cloud sync is used.
 
-Google search supports an optional AI Mode toggle in Settings. When enabled, Google searches use Google's `udm=50` AI Mode route. Android checks the latest GitHub release and shows an **Обновить** button in the browser toolbar when a newer Delta version is available.
+Google search supports an optional AI Mode toggle in Settings. When enabled, text searches open Google's Gemini AI app with the query. Android checks the latest GitHub release and shows an **Обновить** button in the browser toolbar when a newer Delta version is available.
 
 ## Safe Browsing
 

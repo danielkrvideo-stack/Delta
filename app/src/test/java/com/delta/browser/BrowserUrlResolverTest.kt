@@ -33,7 +33,7 @@ class BrowserUrlResolverTest {
     @Test
     fun enablesGoogleAIMode() {
         assertEquals(
-            "https://www.google.com/search?udm=50&q=delta+browser",
+            "https://gemini.google.com/app?q=delta+browser",
             BrowserUrlResolver.resolve("delta browser", "Google", googleAIMode = true)
         )
     }

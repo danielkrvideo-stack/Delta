@@ -24,7 +24,7 @@ android {
         minSdk = 23
         targetSdk = 35
         versionCode = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 19
-        versionName = System.getenv("DELTA_VERSION") ?: "0.1.15"
+        versionName = System.getenv("DELTA_VERSION") ?: "0.1.16"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

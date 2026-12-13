@@ -464,7 +464,7 @@ final class BrowserStore: ObservableObject {
             case "DuckDuckGo": base = "https://duckduckgo.com/?q="
             case "Bing": base = "https://www.bing.com/search?q="
             default: base = preferences.googleAIMode
-                ? "https://www.google.com/search?udm=50&q="
+                ? "https://gemini.google.com/app?q="
                 : "https://www.google.com/search?q="
             }
             destination = URL(string: base + query)
@@ -771,7 +771,7 @@ final class BrowserStore: ObservableObject {
 }
 
 @MainActor
-final class BrowserWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
+final class BrowserWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate, WKScriptMessageHandler {
     weak var store: BrowserStore?
     weak var tab: BrowserTab?
     private var activeDownloads: [ObjectIdentifier: DownloadItem] = [:]
@@ -780,6 +780,75 @@ final class BrowserWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate,
     init(store: BrowserStore, tab: BrowserTab) {
         self.store = store
         self.tab = tab
+    }
+
+    func installBlobDownloadHandler() {
+        guard let webView = tab?.webView else { return }
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: "deltaBlobDownload")
+        webView.configuration.userContentController.add(self, name: "deltaBlobDownload")
+
+        let script = WKUserScript(source: """
+        (() => {
+          document.addEventListener('click', async (event) => {
+            const anchor = event.target && event.target.closest
+              ? event.target.closest('a[download],a[href^="blob:"],button')
+              : null;
+            if (!anchor) return;
+            let url = anchor.href || anchor.dataset?.href || '';
+            if (!url || (!url.startsWith('blob:') && !anchor.hasAttribute('download'))) return;
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            try {
+              const response = await fetch(url);
+              const blob = await response.blob();
+              if (blob.size > 100 * 1024 * 1024) return;
+              const bytes = new Uint8Array(await blob.arrayBuffer());
+              let binary = '';
+              const chunkSize = 0x8000;
+              for (let i = 0; i < bytes.length; i += chunkSize) {
+                binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
+              }
+              const name = anchor.download ||
+                (anchor.getAttribute('aria-label') || 'Gemini-download')
+                  .replace(/[\\\\\\\\/:*?\\"<>|]/g, '_').slice(0, 180);
+              window.webkit.messageHandlers.deltaBlobDownload.postMessage({
+                name: name,
+                mimeType: blob.type || 'application/octet-stream',
+                base64: btoa(binary)
+              });
+            } catch (_) {}
+          }, true);
+        })();
+        """, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page)
+        webView.configuration.userContentController.addUserScript(script)
+    }
+
+    func userContentController(_ userContentController: WKUserContentController,
+                               didReceive message: WKScriptMessage) {
+        guard message.name == "deltaBlobDownload",
+              let body = message.body as? [String: Any],
+              let base64 = body["base64"] as? String,
+              let data = Data(base64Encoded: base64),
+              let store else { return }
+        let rawName = (body["name"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? "Gemini-download"
+        let name = Self.sanitizeDownloadFilename(rawName)
+        let folder = BrowserPreferences.shared.downloadFolder
+        let directory = URL(fileURLWithPath: folder, isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let destination = uniqueURL(directory: directory, filename: name)
+            try data.write(to: destination, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destination.path)
+            store.updateDownload(DownloadItem(name: name, path: destination.path, progress: 1,
+                                              isComplete: true, bytesWritten: Int64(data.count),
+                                              expectedBytes: Int64(data.count)))
+        } catch {
+            store.updateDownload(DownloadItem(name: name,
+                                              path: directory.appendingPathComponent(name).path,
+                                              progress: 0, isComplete: false,
+                                              error: error.localizedDescription))
+        }
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
@@ -817,7 +886,7 @@ final class BrowserWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate,
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
                  decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
-        if Self.isAttachmentResponse(navigationResponse.response) {
+        if Self.shouldDownload(navigationResponse.response) {
             decisionHandler(.download)
         } else if navigationResponse.canShowMIMEType {
             decisionHandler(.allow)
@@ -837,6 +906,24 @@ final class BrowserWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate,
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
         return dispositionType == "attachment"
+    }
+
+    private static func shouldDownload(_ response: URLResponse) -> Bool {
+        if isAttachmentResponse(response) { return true }
+        guard let mime = response.mimeType?.lowercased() else { return false }
+        return mime == "application/octet-stream"
+            || mime == "application/zip"
+            || mime == "application/x-zip-compressed"
+            || mime == "application/gzip"
+            || mime == "application/x-gzip"
+            || mime == "application/pdf"
+            || mime.hasPrefix("application/vnd.")
+            || mime.hasPrefix("application/msword")
+            || mime.hasPrefix("text/csv")
+            || mime == "text/plain"
+            || mime == "text/tab-separated-values"
+            || mime == "application/json"
+            || mime == "application/rtf"
     }
 
     func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
@@ -875,6 +962,10 @@ final class BrowserWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate,
             return
         }
         if navigationAction.shouldPerformDownload {
+            decisionHandler(.download, preferences)
+            return
+        }
+        if url.scheme?.lowercased() == "blob" {
             decisionHandler(.download, preferences)
             return
         }
@@ -1030,6 +1121,14 @@ final class BrowserWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate,
             index += 1
         }
         return candidate
+    }
+
+    private static func sanitizeDownloadFilename(_ filename: String) -> String {
+        let invalid = CharacterSet(charactersIn: "/\\:*?\"<>|")
+        let cleaned = filename.components(separatedBy: invalid).joined(separator: "_")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = cleaned.isEmpty || cleaned == "." || cleaned == ".." ? "Gemini-download" : cleaned
+        return String(name.prefix(180))
     }
 
     private func loadFavicon(for tab: BrowserTab) {

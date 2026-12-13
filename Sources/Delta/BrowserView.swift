@@ -403,6 +403,7 @@ struct BrowserWebView: NSViewRepresentable {
     }
 
     func makeNSView(context: Context) -> WKWebView {
+        context.coordinator.installBlobDownloadHandler()
         tab.webView.navigationDelegate = context.coordinator
         tab.webView.uiDelegate = context.coordinator
         return tab.webView

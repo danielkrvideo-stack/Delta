@@ -497,7 +497,7 @@ internal sealed class BrowserWindow : Form
             "DuckDuckGo" => "https://duckduckgo.com/?q=",
             "Bing" => "https://www.bing.com/search?q=",
             _ => _data.Preferences.GoogleAIMode
-                ? "https://www.google.com/search?udm=50&q="
+                ? "https://gemini.google.com/app?q="
                 : "https://www.google.com/search?q="
         };
         view.CoreWebView2?.Navigate(searchBase + Uri.EscapeDataString(text));
