@@ -248,6 +248,14 @@ internal sealed class BrowserWindow : Form
                     return;
                 }
 
+                if (target.Scheme is "http" or "https" &&
+                    IsGoogleAccountSignInUrl(target))
+                {
+                    e.Cancel = true;
+                    OpenInSystemBrowser(target);
+                    return;
+                }
+
                 if (target.Scheme == "delta-safe")
                 {
                     e.Cancel = true;
@@ -651,6 +659,21 @@ internal sealed class BrowserWindow : Form
         dialog.Controls.Add(list);
         dialog.Controls.Add(buttons);
         dialog.ShowDialog(this);
+    }
+
+    private static bool IsGoogleAccountSignInUrl(Uri uri)
+    {
+        var host = uri.Host.ToLowerInvariant();
+        return host == "accounts.google.com"
+            || host == "accounts.youtube.com"
+            || host == "accounts.googleusercontent.com"
+            || host.StartsWith("accounts.google.", StringComparison.Ordinal)
+            || host == "myaccount.google.com";
+    }
+
+    private static void OpenInSystemBrowser(Uri uri)
+    {
+        Process.Start(new ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true });
     }
 
     private void OpenDownloads()

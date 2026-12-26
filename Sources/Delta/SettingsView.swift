@@ -38,6 +38,10 @@ struct SettingsView: View {
                             Text("Открыть стартовую страницу").tag("home")
                             Text("Открыть домашнюю страницу").tag("homepage")
                         }
+                        Toggle("Автоматически обновлять Delta в 00:00", isOn: $preferences.automaticUpdates)
+                        Text("Если обновление не установлено вручную до полуночи, Delta установит его автоматически, как только появится сеть.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                 case 1:
                     Section("Внешний вид") {

@@ -24,6 +24,7 @@ import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.webkit.SafeBrowsingResponse
+import android.webkit.ValueCallback
 import java.net.HttpURLConnection
 import java.net.URL
 import org.json.JSONObject
@@ -194,6 +195,27 @@ class MainActivity : ComponentActivity() {
 private enum class BrowserPanel { Tabs, Bookmarks, History, Downloads, Settings }
 private enum class AddItemTarget { Bookmark, Shortcut }
 
+private class PendingWebFileChooser {
+    var callback: ValueCallback<Array<Uri>>? = null
+
+    fun complete(resultCode: Int, data: Intent?) {
+        val pending = callback ?: return
+        callback = null
+        pending.onReceiveValue(
+            if (resultCode == android.app.Activity.RESULT_OK) {
+                WebChromeClient.FileChooserParams.parseResult(resultCode, data)
+            } else {
+                null
+            }
+        )
+    }
+
+    fun cancel() {
+        callback?.onReceiveValue(null)
+        callback = null
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun DeltaBrowserApp(
@@ -281,6 +303,12 @@ private fun DeltaBrowserApp(
 
     val openHtml = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) loadHtmlUri(uri)
+    }
+    val pendingWebFileChooser = remember { PendingWebFileChooser() }
+    val webFileChooser = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        pendingWebFileChooser.complete(result.resultCode, result.data)
     }
 
     val currentTab = tabs.firstOrNull { it.id == currentTabId }
@@ -430,6 +458,22 @@ private fun DeltaBrowserApp(
         onOpenInNewTab = { url -> newTab(url) },
         onDownload = { url, userAgent, disposition, mimeType ->
             downloadFile(url, userAgent, disposition, mimeType)
+        },
+        showFileChooser = { params, callback ->
+            pendingWebFileChooser.cancel()
+            pendingWebFileChooser.callback = callback
+            try {
+                webFileChooser.launch(params.createIntent())
+                true
+            } catch (error: Exception) {
+                pendingWebFileChooser.cancel()
+                Toast.makeText(
+                    context,
+                    "Не удалось открыть выбор файла: ${error.localizedMessage}",
+                    Toast.LENGTH_LONG
+                ).show()
+                true
+            }
         }
     )
 
@@ -1000,7 +1044,8 @@ private fun createBrowserWebView(
     onLoading: (Boolean, Int) -> Unit,
     onOffline: (Long) -> Unit,
     onOpenInNewTab: (String) -> Unit,
-    onDownload: (String, String?, String?, String?) -> Unit
+    onDownload: (String, String?, String?, String?) -> Unit,
+    showFileChooser: (WebChromeClient.FileChooserParams, ValueCallback<Array<Uri>>) -> Boolean
 ): WebView = WebView(context).apply {
     layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
     isFocusable = true
@@ -1029,6 +1074,12 @@ private fun createBrowserWebView(
         override fun onProgressChanged(view: WebView, newProgress: Int) {
             onLoading(newProgress < 100, newProgress)
         }
+
+        override fun onShowFileChooser(
+            webView: WebView,
+            filePathCallback: ValueCallback<Array<Uri>>,
+            fileChooserParams: FileChooserParams
+        ): Boolean = showFileChooser(fileChooserParams, filePathCallback)
     }
     webViewClient = object : WebViewClient() {
         override fun onSafeBrowsingHit(
@@ -1072,6 +1123,23 @@ private fun createBrowserWebView(
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
             val url = request.url.toString()
             val scheme = request.url.scheme?.lowercase(Locale.ROOT)
+            val host = request.url.host?.lowercase(Locale.ROOT).orEmpty()
+            if (scheme in setOf("http", "https") &&
+                (host == "accounts.google.com" ||
+                    host == "accounts.youtube.com" ||
+                    host == "accounts.googleusercontent.com" ||
+                    host.startsWith("accounts.google.") ||
+                    host == "myaccount.google.com")
+            ) {
+                runCatching {
+                    context.startActivity(Intent(Intent.ACTION_VIEW, request.url).addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK
+                    ))
+                }.onFailure {
+                    Toast.makeText(context, "Не удалось открыть вход в системном браузере", Toast.LENGTH_LONG).show()
+                }
+                return true
+            }
             if (request.isForMainFrame && scheme in setOf("http", "https")) {
                 view.settings.javaScriptEnabled = true
                 return false

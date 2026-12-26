@@ -629,6 +629,7 @@ class DeltaWindow(Gtk.Window):
         webview.connect("notify::uri", self.on_uri_changed)
         webview.connect("create", self.on_create_view)
         webview.connect("decide-policy", self.on_decide_policy)
+        webview.connect("run-file-chooser", self.on_run_file_chooser)
         tab_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
         label = Gtk.Label(label="Новая вкладка")
         close = Gtk.Button(label="×")
@@ -793,6 +794,24 @@ class DeltaWindow(Gtk.Window):
         new_view = self.new_tab(save=False)
         return new_view
 
+    def on_run_file_chooser(self, webview, request):
+        dialog = Gtk.FileChooserDialog(
+            title="Выберите файл для загрузки",
+            parent=self,
+            action=Gtk.FileChooserAction.OPEN,
+        )
+        dialog.add_button(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL)
+        dialog.add_button("Выбрать", Gtk.ResponseType.ACCEPT)
+        dialog.set_select_multiple(request.get_select_multiple())
+        try:
+            if dialog.run() == Gtk.ResponseType.ACCEPT:
+                request.select_files(dialog.get_filenames())
+            else:
+                request.cancel()
+        finally:
+            dialog.destroy()
+        return True
+
     def on_decide_policy(self, webview, decision, decision_type):
         if decision_type == WebKit2.PolicyDecisionType.NEW_WINDOW_ACTION:
             decision.use()
@@ -801,8 +820,19 @@ class DeltaWindow(Gtk.Window):
             action = decision.get_navigation_action()
             request = action.get_request()
             uri = request.get_uri()
-            self.pending_safe_navigations.pop(webview, None)
             parsed = urlparse(uri)
+            host = (parsed.hostname or "").lower()
+            if parsed.scheme in ("http", "https") and (
+                host == "accounts.google.com"
+                or host == "accounts.youtube.com"
+                or host == "accounts.googleusercontent.com"
+                or host.startswith("accounts.google.")
+                or host == "myaccount.google.com"
+            ):
+                decision.ignore()
+                subprocess.Popen(["xdg-open", uri], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return True
+            self.pending_safe_navigations.pop(webview, None)
             if parsed.scheme == "delta-safe":
                 decision.ignore()
                 if parsed.netloc == "proceed":

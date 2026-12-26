@@ -71,7 +71,8 @@ final class BrowserPreferences: ObservableObject {
     private static let legacyKeys = [
         "delta.homepage", "delta.searchEngine", "delta.newTabMode", "delta.startupMode",
         "delta.theme", "delta.zoom", "delta.downloadFolder", "delta.dinoBest",
-        "delta.safeBrowsingEnabled", "delta.safeBrowsingAPIKey", "delta.googleAIMode"
+        "delta.safeBrowsingEnabled", "delta.safeBrowsingAPIKey", "delta.googleAIMode",
+        "delta.automaticUpdates"
     ]
 
     private struct SavedValues: Codable {
@@ -86,10 +87,12 @@ final class BrowserPreferences: ObservableObject {
         var safeBrowsingEnabled: Bool
         var safeBrowsingAPIKey: String
         var googleAIMode: Bool
+        var automaticUpdates: Bool
 
         init(homepage: String, searchEngine: String, newTabMode: String, startupMode: String,
              theme: String, zoom: Double, downloadFolder: String, dinoBest: Int,
-             safeBrowsingEnabled: Bool, safeBrowsingAPIKey: String, googleAIMode: Bool) {
+             safeBrowsingEnabled: Bool, safeBrowsingAPIKey: String, googleAIMode: Bool,
+             automaticUpdates: Bool) {
             self.homepage = homepage
             self.searchEngine = searchEngine
             self.newTabMode = newTabMode
@@ -101,6 +104,7 @@ final class BrowserPreferences: ObservableObject {
             self.safeBrowsingEnabled = safeBrowsingEnabled
             self.safeBrowsingAPIKey = safeBrowsingAPIKey
             self.googleAIMode = googleAIMode
+            self.automaticUpdates = automaticUpdates
         }
 
         init(from decoder: Decoder) throws {
@@ -116,6 +120,7 @@ final class BrowserPreferences: ObservableObject {
             safeBrowsingEnabled = try container.decodeIfPresent(Bool.self, forKey: .safeBrowsingEnabled) ?? true
             safeBrowsingAPIKey = try container.decodeIfPresent(String.self, forKey: .safeBrowsingAPIKey) ?? ""
             googleAIMode = try container.decodeIfPresent(Bool.self, forKey: .googleAIMode) ?? false
+            automaticUpdates = try container.decodeIfPresent(Bool.self, forKey: .automaticUpdates) ?? true
         }
     }
 
@@ -137,6 +142,7 @@ final class BrowserPreferences: ObservableObject {
     @Published var safeBrowsingEnabled: Bool { didSet { persist() } }
     @Published var safeBrowsingAPIKey: String { didSet { persist() } }
     @Published var googleAIMode: Bool { didSet { persist() } }
+    @Published var automaticUpdates: Bool { didSet { persist() } }
 
     private init() {
         let defaults = UserDefaults.standard
@@ -156,7 +162,8 @@ final class BrowserPreferences: ObservableObject {
             dinoBest: max(0, defaults.integer(forKey: "delta.dinoBest")),
             safeBrowsingEnabled: defaults.object(forKey: "delta.safeBrowsingEnabled") as? Bool ?? true,
             safeBrowsingAPIKey: defaults.string(forKey: "delta.safeBrowsingAPIKey") ?? "",
-            googleAIMode: defaults.object(forKey: "delta.googleAIMode") as? Bool ?? false
+            googleAIMode: defaults.object(forKey: "delta.googleAIMode") as? Bool ?? false,
+            automaticUpdates: defaults.object(forKey: "delta.automaticUpdates") as? Bool ?? true
         )
 
         if FileManager.default.fileExists(atPath: preferencesURL.path) {
@@ -188,6 +195,7 @@ final class BrowserPreferences: ObservableObject {
         safeBrowsingEnabled = values.safeBrowsingEnabled
         safeBrowsingAPIKey = values.safeBrowsingAPIKey
         googleAIMode = values.googleAIMode
+        automaticUpdates = values.automaticUpdates
         ready = true
         if migrationNeeded && canPersist { persist() }
     }
@@ -205,7 +213,8 @@ final class BrowserPreferences: ObservableObject {
             dinoBest: dinoBest,
             safeBrowsingEnabled: safeBrowsingEnabled,
             safeBrowsingAPIKey: safeBrowsingAPIKey,
-            googleAIMode: googleAIMode
+            googleAIMode: googleAIMode,
+            automaticUpdates: automaticUpdates
         )
         do {
             let directory = preferencesURL.deletingLastPathComponent()
@@ -784,12 +793,21 @@ final class BrowserWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate,
 
     func installBlobDownloadHandler() {
         guard let webView = tab?.webView else { return }
-        webView.configuration.userContentController.removeScriptMessageHandler(forName: "deltaBlobDownload")
-        webView.configuration.userContentController.add(self, name: "deltaBlobDownload")
+        let downloadWorld = WKContentWorld.world(name: "DeltaBlobDownloads")
+        webView.configuration.userContentController.removeScriptMessageHandler(
+            forName: "deltaBlobDownload",
+            contentWorld: downloadWorld
+        )
+        webView.configuration.userContentController.add(
+            self,
+            contentWorld: downloadWorld,
+            name: "deltaBlobDownload"
+        )
 
         let script = WKUserScript(source: """
         (() => {
           document.addEventListener('click', async (event) => {
+            if (!event.isTrusted) return;
             const anchor = event.target && event.target.closest
               ? event.target.closest('a[download],a[href^="blob:"],button')
               : null;
@@ -800,8 +818,11 @@ final class BrowserWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate,
             event.stopImmediatePropagation();
             try {
               const response = await fetch(url);
+              if (!response.ok) throw new Error(`HTTP ${response.status}`);
               const blob = await response.blob();
-              if (blob.size > 100 * 1024 * 1024) return;
+              if (blob.size > 100 * 1024 * 1024) {
+                throw new Error('The download exceeds Delta’s 100 MiB limit.');
+              }
               const bytes = new Uint8Array(await blob.arrayBuffer());
               let binary = '';
               const chunkSize = 0x8000;
@@ -816,19 +837,27 @@ final class BrowserWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate,
                 mimeType: blob.type || 'application/octet-stream',
                 base64: btoa(binary)
               });
-            } catch (_) {}
+            } catch (error) {
+              console.error('Delta could not download this file:', error);
+            }
           }, true);
         })();
-        """, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page)
+        """, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: downloadWorld)
         webView.configuration.userContentController.addUserScript(script)
     }
 
     func userContentController(_ userContentController: WKUserContentController,
                                didReceive message: WKScriptMessage) {
+        let maximumDownloadSize = 100 * 1024 * 1024
         guard message.name == "deltaBlobDownload",
+              message.frameInfo.isMainFrame,
+              let sourceURL = message.frameInfo.request.url,
+              sourceURL.scheme == "https" || sourceURL.scheme == "http",
               let body = message.body as? [String: Any],
               let base64 = body["base64"] as? String,
+              base64.utf8.count <= ((maximumDownloadSize + 2) / 3) * 4,
               let data = Data(base64Encoded: base64),
+              data.count <= maximumDownloadSize,
               let store else { return }
         let rawName = (body["name"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? "Gemini-download"
@@ -946,6 +975,18 @@ final class BrowserWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate,
         return newTab.webView
     }
 
+    func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters,
+                 initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping ([URL]?) -> Void) {
+        let panel = NSOpenPanel()
+        panel.title = "Выберите файл для загрузки"
+        panel.prompt = "Выбрать"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = parameters.allowsMultipleSelection
+        completionHandler(panel.runModal() == .OK ? panel.urls : nil)
+    }
+
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         tab?.syncNavigationState()
     }
@@ -979,6 +1020,11 @@ final class BrowserWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate,
                 interstitialURL = nil
                 if webView.canGoBack { webView.goBack() } else { webView.loadHTMLString("", baseURL: nil) }
             }
+            return
+        }
+        if Self.isGoogleAccountSignInURL(url) {
+            decisionHandler(.cancel, preferences)
+            NSWorkspace.shared.open(url)
             return
         }
         if url.isFileURL {
@@ -1050,6 +1096,15 @@ final class BrowserWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate,
             .replacingOccurrences(of: ">", with: "&gt;")
             .replacingOccurrences(of: "\"", with: "&quot;")
             .replacingOccurrences(of: "'", with: "&#39;")
+    }
+
+    private static func isGoogleAccountSignInURL(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased() else { return false }
+        return host == "accounts.google.com"
+            || host == "accounts.youtube.com"
+            || host == "accounts.googleusercontent.com"
+            || host.hasPrefix("accounts.google.")
+            || (host == "myaccount.google.com")
     }
 
     func download(_ download: WKDownload, decideDestinationUsing response: URLResponse,

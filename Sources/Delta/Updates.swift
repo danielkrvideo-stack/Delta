@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import CryptoKit
 import Foundation
+import Network
 
 struct DeltaRelease: Decodable {
     struct Asset: Decodable {
@@ -47,12 +48,18 @@ final class UpdateManager: ObservableObject {
     private let repository = "danielkrvideo-stack/Delta"
     private let archiveName = "Delta-macos-intel.zip"
     private let session: URLSession
+    private let networkMonitor = NWPathMonitor()
+    private let networkMonitorQueue = DispatchQueue(label: "com.delta.browser.updates.network")
+    private var midnightTimer: Timer?
+    private var pendingAutomaticInstall = false
+    private var networkIsAvailable = false
 
     private init() {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 20
         configuration.timeoutIntervalForResource = 300
         session = URLSession(configuration: configuration)
+        startAutomaticUpdateServices()
     }
 
     var availableVersion: String? {
@@ -67,7 +74,7 @@ final class UpdateManager: ObservableObject {
         }
     }
 
-    func checkForUpdates(showStatus: Bool = false) async {
+    func checkForUpdates(showStatus: Bool = false, allowAutomaticInstall: Bool = false) async {
         guard !isBusy else { return }
         state = .checking
         if showStatus { updateStatus = "Проверка обновлений…" }
@@ -121,6 +128,10 @@ final class UpdateManager: ObservableObject {
                 checksumURL: checksum.browserDownloadURL
             )
             updateStatus = "Доступно обновление \(latestVersion)."
+            if allowAutomaticInstall && BrowserPreferences.shared.automaticUpdates {
+                pendingAutomaticInstall = false
+                await installUpdate()
+            }
         } catch {
             NSLog("Delta update check failed: %@", error.localizedDescription)
             state = .failed(error.localizedDescription)
@@ -198,6 +209,52 @@ final class UpdateManager: ObservableObject {
 
     private func isTrustedGitHubURL(_ url: URL) -> Bool {
         isTrustedGitHubURLValue(url)
+    }
+
+    private func startAutomaticUpdateServices() {
+        scheduleNextMidnightCheck()
+
+        networkMonitor.pathUpdateHandler = { [weak self] path in
+            let available = path.status == .satisfied
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let becameAvailable = available && !self.networkIsAvailable
+                self.networkIsAvailable = available
+                guard becameAvailable,
+                      self.pendingAutomaticInstall,
+                      BrowserPreferences.shared.automaticUpdates else { return }
+                await self.checkForUpdates(showStatus: false, allowAutomaticInstall: true)
+            }
+        }
+        networkMonitor.start(queue: networkMonitorQueue)
+    }
+
+    private func scheduleNextMidnightCheck() {
+        midnightTimer?.invalidate()
+        let calendar = Calendar(identifier: .gregorian)
+        let components = DateComponents(hour: 0, minute: 0, second: 0)
+        guard let midnight = calendar.nextDate(
+            after: Date(),
+            matching: components,
+            matchingPolicy: .nextTime,
+            repeatedTimePolicy: .first,
+            direction: .forward
+        ) else { return }
+        let interval = max(1, midnight.timeIntervalSinceNow)
+        midnightTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                guard BrowserPreferences.shared.automaticUpdates else {
+                    self.scheduleNextMidnightCheck()
+                    return
+                }
+                self.pendingAutomaticInstall = true
+                await self.checkForUpdates(showStatus: false, allowAutomaticInstall: true)
+                self.scheduleNextMidnightCheck()
+            }
+        }
+        RunLoop.main.add(midnightTimer!, forMode: .common)
     }
 
     private func downloadLimited(from url: URL, maximumSize: Int64,
