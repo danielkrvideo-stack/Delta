@@ -622,6 +622,7 @@ class DeltaWindow(Gtk.Window):
         ):
             if settings.find_property(name):
                 settings.set_property(name, False)
+        default_user_agent = settings.get_property("user-agent") if settings.find_property("user-agent") else ""
         webview.set_zoom_level(float(self.state["preferences"]["zoom"]))
         webview.connect("load-changed", self.on_load_changed)
         webview.connect("load-failed", self.on_load_failed)
@@ -640,7 +641,11 @@ class DeltaWindow(Gtk.Window):
         tab_box.pack_start(close, False, False, 0)
         tab_box.show_all()
         index = self.notebook.append_page(webview, tab_box)
-        self.webviews[webview] = {"label": label, "address": initial_url or ""}
+        self.webviews[webview] = {
+            "label": label,
+            "address": initial_url or "",
+            "default_user_agent": default_user_agent,
+        }
         self.notebook.set_current_page(index)
         webview.show()
         if initial_url:
@@ -822,6 +827,20 @@ class DeltaWindow(Gtk.Window):
             uri = request.get_uri()
             parsed = urlparse(uri)
             host = (parsed.hostname or "").lower()
+            if parsed.scheme in ("http", "https"):
+                settings = webview.get_settings()
+                if settings.find_property("user-agent"):
+                    if host == "studio.youtube.com" or host == "youtube.com" or host.endswith(".youtube.com"):
+                        settings.set_property(
+                            "user-agent",
+                            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                            "AppleWebKit/605.1.15 (KHTML, like Gecko) "
+                            "Version/17.0 Safari/605.1.15",
+                        )
+                    else:
+                        default_user_agent = self.webviews.get(webview, {}).get("default_user_agent")
+                        if default_user_agent:
+                            settings.set_property("user-agent", default_user_agent)
             if parsed.scheme in ("http", "https") and (
                 host == "accounts.google.com"
                 or host == "accounts.youtube.com"

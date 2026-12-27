@@ -966,6 +966,11 @@ final class BrowserWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate,
 
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        if let url = navigationAction.request.url,
+           Self.isGoogleAccountSignInURL(url) {
+            Self.openGoogleAccountInSafari(url)
+            return nil
+        }
         guard !navigationAction.shouldPerformDownload,
               navigationAction.targetFrame == nil,
               let store else { return nil }
@@ -1024,8 +1029,13 @@ final class BrowserWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate,
         }
         if Self.isGoogleAccountSignInURL(url) {
             decisionHandler(.cancel, preferences)
-            NSWorkspace.shared.open(url)
+            Self.openGoogleAccountInSafari(url)
             return
+        }
+        if url.scheme == "https" || url.scheme == "http" {
+            webView.customUserAgent = Self.isYouTubeStudioURL(url)
+                ? Self.youtubeStudioUserAgent()
+                : nil
         }
         if url.isFileURL {
             let fileURL = url.standardizedFileURL
@@ -1105,6 +1115,32 @@ final class BrowserWebCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate,
             || host == "accounts.googleusercontent.com"
             || host.hasPrefix("accounts.google.")
             || (host == "myaccount.google.com")
+    }
+
+    private static func openGoogleAccountInSafari(_ url: URL) {
+        if let safari = NSWorkspace.shared.urlForApplication(
+            withBundleIdentifier: "com.apple.Safari"
+        ) {
+            let configuration = NSWorkspace.OpenConfiguration()
+            NSWorkspace.shared.open([url], withApplicationAt: safari, configuration: configuration)
+            return
+        }
+        NSWorkspace.shared.open(url)
+    }
+
+    private static func youtubeStudioUserAgent() -> String {
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+            + "AppleWebKit/605.1.15 (KHTML, like Gecko) "
+            + "Version/17.0 Safari/605.1.15"
+    }
+
+    private static func isYouTubeStudioURL(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased() else { return false }
+        return host == "studio.youtube.com"
+            || host.hasSuffix(".studio.youtube.com")
+            || host == "youtube.com"
+            || host.hasSuffix(".youtube.com")
+            || host == "youtu.be"
     }
 
     func download(_ download: WKDownload, decideDestinationUsing response: URLResponse,
